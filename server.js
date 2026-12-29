@@ -3,149 +3,37 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { createDatabase } from './database.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
 const dataDir = path.resolve(root, process.env.DATA_DIR || './data');
-const databasePath = path.join(dataDir, 'ivssu-election.sqlite');
+const databaseUrl = String(process.env.DATABASE_URL || '').trim();
+if (process.env.RENDER_SERVICE_ID && !databaseUrl) {
+  throw new Error('DATABASE_URL is required on Render. Refusing to create a new ephemeral SQLite database.');
+}
+const database = await createDatabase({ databaseUrl, dataDir });
+const { all, get, run, transaction } = database;
+const databasePath = database.databasePath || 'Supabase PostgreSQL (DATABASE_URL)';
 const port = Number(process.env.PORT || 4170);
 const host = process.env.HOST || '127.0.0.1';
 const cookieSecure = process.env.COOKIE_SECURE === 'true' || /^https:/i.test(process.env.PUBLIC_URL || '');
 const electionSlug = 'ivssu-central-executives-2026';
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-fs.mkdirSync(dataDir, { recursive: true });
-const db = new DatabaseSync(databasePath);
-db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-db.exec(`
-  CREATE TABLE IF NOT EXISTS elections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    slug TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    organization TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'open', 'closed')),
-    starts_at TEXT NOT NULL,
-    screening_url TEXT NOT NULL,
-    registration_open INTEGER NOT NULL DEFAULT 1,
-    registration_closes_at TEXT,
-    voting_starts_at TEXT,
-    voting_closes_at TEXT,
-    opened_at TEXT,
-    closed_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE TABLE IF NOT EXISTS candidates (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
-    office TEXT NOT NULL,
-    name TEXT NOT NULL,
-    sort_order INTEGER NOT NULL,
-    screening_status TEXT NOT NULL DEFAULT 'pending'
-      CHECK (screening_status IN ('pending', 'cleared', 'disqualified')),
-    UNIQUE (election_id, office, name)
-  );
-  CREATE INDEX IF NOT EXISTS ix_candidates_order ON candidates(election_id, sort_order);
-  CREATE TABLE IF NOT EXISTS admins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE TABLE IF NOT EXISTS admin_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL UNIQUE,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT
-  );
-  CREATE TABLE IF NOT EXISTS voters (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    matric_hash TEXT NOT NULL,
-    voter_key_hash TEXT NOT NULL UNIQUE,
-    access_hash TEXT NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    registration_status TEXT NOT NULL DEFAULT 'approved'
-      CHECK (registration_status IN ('pending', 'approved', 'rejected')),
-    email TEXT NOT NULL DEFAULT '',
-    matric_ciphertext TEXT NOT NULL DEFAULT '',
-    created_by INTEGER REFERENCES admins(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (election_id, matric_hash)
-  );
-  CREATE INDEX IF NOT EXISTS ix_voters_election ON voters(election_id, is_active);
-  CREATE TABLE IF NOT EXISTS voter_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    voter_id INTEGER NOT NULL REFERENCES voters(id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL UNIQUE,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT
-  );
-  CREATE TABLE IF NOT EXISTS participation (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
-    voter_id INTEGER NOT NULL REFERENCES voters(id) ON DELETE CASCADE,
-    UNIQUE (election_id, voter_id)
-  );
-  CREATE TABLE IF NOT EXISTS ballots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
-    choices_json TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS ix_ballots_election ON ballots(election_id);
-  CREATE TABLE IF NOT EXISTS login_attempts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    identifier TEXT NOT NULL,
-    ip TEXT NOT NULL,
-    success INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS ix_login_attempts_identifier ON login_attempts(identifier, success, created_at);
-  CREATE INDEX IF NOT EXISTS ix_login_attempts_ip ON login_attempts(ip, success, created_at);
-  CREATE TABLE IF NOT EXISTS registration_attempts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ip TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS ix_registration_attempts_ip ON registration_attempts(ip, created_at);
-  CREATE TABLE IF NOT EXISTS audit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
-    action TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
-
-function ensureColumn(table, column, definition) {
-  const columns = all(`PRAGMA table_info(${table})`).map((item) => item.name);
-  if (!columns.includes(column)) run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-}
-
-ensureColumn('elections', 'registration_open', 'INTEGER NOT NULL DEFAULT 1');
-ensureColumn('elections', 'registration_closes_at', 'TEXT');
-ensureColumn('elections', 'voting_starts_at', 'TEXT');
-ensureColumn('elections', 'voting_closes_at', 'TEXT');
-ensureColumn('voters', 'registration_status', "TEXT NOT NULL DEFAULT 'approved'");
-ensureColumn('voters', 'email', "TEXT NOT NULL DEFAULT ''");
-ensureColumn('voters', 'matric_ciphertext', "TEXT NOT NULL DEFAULT ''");
-
-db.prepare(
+await run(
   `INSERT OR IGNORE INTO elections (slug, title, organization, status, starts_at, screening_url)
    VALUES (?, ?, ?, 'draft', ?, ?)`,
-).run(
-  electionSlug,
-  'Central Executives Council Elections',
-  "Ife Varsity Saki Students' Union (IVSSU)",
-  '2026-12-29T19:00:00+01:00',
-  'https://meet.google.com/ywu-opgk-pnd',
+  [
+    electionSlug,
+    'Central Executives Council Elections',
+    "Ife Varsity Saki Students' Union (IVSSU)",
+    '2026-12-29T19:00:00+01:00',
+    'https://meet.google.com/ywu-opgk-pnd',
+  ],
 );
 
-const electionId = get('SELECT id FROM elections WHERE slug = ?', [electionSlug]).id;
+const electionId = (await get('SELECT id FROM elections WHERE slug = ?', [electionSlug])).id;
 const initialCandidates = [
   ['President', 'Olayiwola Peace'],
   ['Vice President', 'Adedokun Charity Adesewa'],
@@ -156,10 +44,12 @@ const initialCandidates = [
   ['Public Relations Officer', 'Oyewoade Isaac Tolulope'],
 ];
 const officialOffices = [...new Set(initialCandidates.map(([office]) => office))];
-const addCandidate = db.prepare(
-  'INSERT OR IGNORE INTO candidates (election_id, office, name, sort_order) VALUES (?, ?, ?, ?)',
-);
-initialCandidates.forEach(([office, name], index) => addCandidate.run(electionId, office, name, index + 1));
+for (const [index, [office, name]] of initialCandidates.entries()) {
+  await run(
+    'INSERT OR IGNORE INTO candidates (election_id, office, name, sort_order) VALUES (?, ?, ?, ?)',
+    [electionId, office, name, index + 1],
+  );
+}
 
 const adminRecoveryWindowMs = 30 * 60 * 1000;
 const adminRecoveryCode = crypto.randomBytes(32).toString('base64url');
@@ -234,30 +124,6 @@ function consumeAdminRecoveryCode(value) {
     fail(401, 'The setup/recovery code is incorrect.', 'invalid_setup_code');
   }
   adminRecoveryUsed = true;
-}
-
-function get(sql, params = []) {
-  return db.prepare(sql).get(...params);
-}
-
-function all(sql, params = []) {
-  return db.prepare(sql).all(...params);
-}
-
-function run(sql, params = []) {
-  return db.prepare(sql).run(...params);
-}
-
-function transaction(callback) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = callback();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
 }
 
 function sha256(value) {
@@ -350,10 +216,10 @@ function cookie(name, value, { maxAge, clear = false } = {}) {
   return parts.join('; ');
 }
 
-function createAdminSession(res, admin) {
+async function createAdminSession(res, admin) {
   const token = crypto.randomBytes(32).toString('base64url');
   const expires = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
-  run('INSERT INTO admin_sessions (admin_id, token_hash, expires_at) VALUES (?, ?, ?)', [
+  await run('INSERT INTO admin_sessions (admin_id, token_hash, expires_at) VALUES (?, ?, ?)', [
     admin.id,
     sha256(token),
     expires,
@@ -361,13 +227,13 @@ function createAdminSession(res, admin) {
   res.setHeader('Set-Cookie', cookie('ivssu_admin', token, { maxAge: 4 * 60 * 60 }));
 }
 
-function identifySession(req, type) {
+async function identifySession(req, type) {
   const cookieName = type === 'admin' ? 'ivssu_admin' : 'ivssu_voter';
   const token = parseCookies(req.headers.cookie)[cookieName];
   if (!token) return null;
   const table = type === 'admin' ? 'admin_sessions' : 'voter_sessions';
   const identity = type === 'admin' ? 'admin_id' : 'voter_id';
-  const user = get(
+  const user = await get(
     `SELECT s.id AS session_id, s.${identity} AS user_id, s.expires_at
        FROM ${table} s
       WHERE s.token_hash = ? AND s.revoked_at IS NULL`,
@@ -377,17 +243,17 @@ function identifySession(req, type) {
   return user;
 }
 
-function requireAdmin(req) {
-  const session = identifySession(req, 'admin');
+async function requireAdmin(req) {
+  const session = await identifySession(req, 'admin');
   if (!session) throw new ApiError(401, 'Sign in to the committee dashboard.');
-  req.admin = get('SELECT id, email, name FROM admins WHERE id = ?', [session.user_id]);
+  req.admin = await get('SELECT id, email, name FROM admins WHERE id = ?', [session.user_id]);
   if (!req.admin) throw new ApiError(401, 'Sign in to the committee dashboard.');
 }
 
-function requireVoter(req) {
-  const session = identifySession(req, 'voter');
+async function requireVoter(req) {
+  const session = await identifySession(req, 'voter');
   if (!session) throw new ApiError(401, 'Sign in with your voter credentials to continue.');
-  const voter = get(
+  const voter = await get(
     'SELECT id, name, election_id, is_active, registration_status FROM voters WHERE id = ?',
     [session.user_id],
   );
@@ -432,17 +298,17 @@ function fail(status, message, code) {
   throw new ApiError(status, message, code);
 }
 
-function election() {
-  const row = get('SELECT * FROM elections WHERE id = ?', [electionId]);
+async function election() {
+  const row = await get('SELECT * FROM elections WHERE id = ?', [electionId]);
   if (!row) fail(404, 'Election not found.', 'not_found');
   return row;
 }
 
-function electionStatus(row, now = Date.now()) {
+async function electionStatus(row, now = Date.now()) {
   if (row.status === 'closed') return 'closed';
   if (row.status === 'open') {
     if (row.voting_closes_at && now >= Date.parse(row.voting_closes_at)) {
-      run("UPDATE elections SET status = 'closed', closed_at = datetime('now') WHERE id = ?", [row.id]);
+      await run("UPDATE elections SET status = 'closed', closed_at = datetime('now') WHERE id = ?", [row.id]);
       row.status = 'closed';
       return 'closed';
     }
@@ -452,9 +318,9 @@ function electionStatus(row, now = Date.now()) {
     row.voting_starts_at &&
     now >= Date.parse(row.voting_starts_at) &&
     (!row.voting_closes_at || now < Date.parse(row.voting_closes_at)) &&
-    !electionReadinessError()
+    !(await electionReadinessError())
   ) {
-    run(
+    await run(
       `UPDATE elections SET status = 'open', opened_at = ? WHERE id = ?`,
       [row.voting_starts_at, row.id],
     );
@@ -464,40 +330,40 @@ function electionStatus(row, now = Date.now()) {
   return 'draft';
 }
 
-function registrationIsOpen(row, now = Date.now()) {
+async function registrationIsOpen(row, now = Date.now()) {
   return (
     Boolean(row.registration_open) &&
-    electionStatus(row, now) === 'draft' &&
+    (await electionStatus(row, now)) === 'draft' &&
     (!row.voting_starts_at || now < Date.parse(row.voting_starts_at)) &&
     (!row.registration_closes_at || now < Date.parse(row.registration_closes_at))
   );
 }
 
-function electionReadinessError() {
-  const pending = get(
+async function electionReadinessError() {
+  const pending = (await get(
     "SELECT COUNT(*) AS count FROM candidates WHERE election_id = ? AND screening_status = 'pending'",
     [electionId],
-  ).count;
+  )).count;
   if (pending) return 'Complete screening for every aspirant before opening the election.';
-  const missingOffice = get(
+  const missingOffice = await get(
     `SELECT office FROM candidates WHERE election_id = ? GROUP BY office
       HAVING SUM(CASE WHEN screening_status = 'cleared' THEN 1 ELSE 0 END) = 0 LIMIT 1`,
     [electionId],
   );
   if (missingOffice) return `At least one candidate for ${missingOffice.office} must be cleared.`;
-  const eligible = get(
+  const eligible = (await get(
     `SELECT COUNT(*) AS count FROM voters
       WHERE election_id = ? AND is_active = 1 AND registration_status = 'approved'`,
     [electionId],
-  ).count;
+  )).count;
   if (!eligible) return 'Issue voter credentials before opening the election.';
   return '';
 }
 
-function publicElection(row, includeResults = true) {
-  const status = electionStatus(row);
+async function publicElection(row, includeResults = true) {
+  const status = await electionStatus(row);
   const screeningFilter = status === 'draft' ? '' : "AND screening_status = 'cleared'";
-  const candidates = all(
+  const candidates = await all(
     `SELECT id, office, name, sort_order, screening_status
        FROM candidates WHERE election_id = ? ${screeningFilter}
       ORDER BY sort_order`,
@@ -510,23 +376,23 @@ function publicElection(row, includeResults = true) {
     status,
     starts_at: row.starts_at,
     screening_url: row.screening_url,
-    registration_open: registrationIsOpen(row),
+    registration_open: await registrationIsOpen(row),
     registration_closes_at: row.registration_closes_at,
     voting_starts_at: row.voting_starts_at,
     voting_closes_at: row.voting_closes_at,
     candidates,
-    results: includeResults && status === 'closed' ? electionResults(row.id) : null,
+    results: includeResults && status === 'closed' ? await electionResults(row.id) : null,
   };
 }
 
-function electionResults(id) {
-  const candidates = all(
+async function electionResults(id) {
+  const candidates = await all(
     `SELECT id, office, name, sort_order
        FROM candidates WHERE election_id = ? AND screening_status = 'cleared'
       ORDER BY sort_order`,
     [id],
   );
-  const ballots = all('SELECT choices_json FROM ballots WHERE election_id = ?', [id]);
+  const ballots = await all('SELECT choices_json FROM ballots WHERE election_id = ?', [id]);
   const offices = new Map();
   for (const candidate of candidates) {
     if (!offices.has(candidate.office)) {
@@ -578,12 +444,12 @@ function normalizeLegacyVoterCode(value, field) {
   return code;
 }
 
-function validateCandidateOffice(value) {
+async function validateCandidateOffice(value) {
   const office = validateName(value, 'Position');
   const officialOffice = officialOffices.find((candidateOffice) => candidateOffice.toLowerCase() === office.toLowerCase());
   if (officialOffice) return officialOffice;
-  const existingOffice = get(
-    'SELECT office FROM candidates WHERE election_id = ? AND office = ? COLLATE NOCASE LIMIT 1',
+  const existingOffice = await get(
+    'SELECT office FROM candidates WHERE election_id = ? AND lower(office) = lower(?) LIMIT 1',
     [electionId, office],
   );
   if (!existingOffice) fail(400, 'Choose one of the listed election positions.', 'bad_request');
@@ -608,42 +474,42 @@ function parseScheduleTime(value, field) {
   return new Date(timestamp).toISOString();
 }
 
-function recordLogin(identifier, ip, success) {
-  run('INSERT INTO login_attempts (identifier, ip, success, created_at) VALUES (?, ?, ?, ?)', [
+async function recordLogin(identifier, ip, success) {
+  await run('INSERT INTO login_attempts (identifier, ip, success, created_at) VALUES (?, ?, ?, ?)', [
     identifier,
     ip,
     success ? 1 : 0,
     Date.now(),
   ]);
-  run('DELETE FROM login_attempts WHERE created_at < ?', [Date.now() - 30 * 24 * 60 * 60 * 1000]);
+  await run('DELETE FROM login_attempts WHERE created_at < ?', [Date.now() - 30 * 24 * 60 * 60 * 1000]);
 }
 
-function checkLoginLimit(identifier, ip) {
+async function checkLoginLimit(identifier, ip) {
   const cutoff = Date.now() - 15 * 60 * 1000;
-  const accountCount = get(
+  const accountCount = (await get(
     'SELECT COUNT(*) AS count FROM login_attempts WHERE identifier = ? AND success = 0 AND created_at > ?',
     [identifier, cutoff],
-  ).count;
-  const ipCount = get(
+  )).count;
+  const ipCount = (await get(
     'SELECT COUNT(*) AS count FROM login_attempts WHERE ip = ? AND success = 0 AND created_at > ?',
     [ip, cutoff],
-  ).count;
+  )).count;
   if (accountCount >= 8 || ipCount >= 32) fail(429, 'Too many sign-in attempts. Wait 15 minutes and try again.', 'rate_limited');
 }
 
-function checkRegistrationLimit(ip) {
+async function checkRegistrationLimit(ip) {
   const cutoff = Date.now() - 60 * 60 * 1000;
-  const attempts = get(
+  const attempts = (await get(
     'SELECT COUNT(*) AS count FROM registration_attempts WHERE ip = ? AND created_at > ?',
     [ip, cutoff],
-  ).count;
+  )).count;
   if (attempts >= 12) fail(429, 'Too many registration attempts. Please try again later.', 'rate_limited');
-  run('INSERT INTO registration_attempts (ip, created_at) VALUES (?, ?)', [ip, Date.now()]);
-  run('DELETE FROM registration_attempts WHERE created_at < ?', [Date.now() - 24 * 60 * 60 * 1000]);
+  await run('INSERT INTO registration_attempts (ip, created_at) VALUES (?, ?)', [ip, Date.now()]);
+  await run('DELETE FROM registration_attempts WHERE created_at < ?', [Date.now() - 24 * 60 * 60 * 1000]);
 }
 
-function audit(adminId, action, detail = '') {
-  run('INSERT INTO audit_log (admin_id, action, detail) VALUES (?, ?, ?)', [
+async function audit(adminId, action, detail = '') {
+  await run('INSERT INTO audit_log (admin_id, action, detail) VALUES (?, ?, ?)', [
     adminId,
     action.slice(0, 80),
     detail.slice(0, 500),
@@ -674,7 +540,7 @@ async function handleApi(req, res, url) {
 
   if (method === 'GET' && pathname === '/api/admin/setup-status') {
     sendJson(res, 200, {
-      setup_required: !get('SELECT id FROM admins LIMIT 1'),
+      setup_required: !(await get('SELECT id FROM admins LIMIT 1')),
       recovery_available:
         !adminRecoveryUsed && Date.now() < adminRecoveryExpiresAt && adminRecoveryAttempts < 5,
     });
@@ -682,13 +548,13 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'GET' && pathname === '/api/election') {
-    sendJson(res, 200, { election: publicElection(election()) });
+    sendJson(res, 200, { election: await publicElection(await election()) });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/voter/register') {
-    const current = election();
-    if (!registrationIsOpen(current)) {
+    const current = await election();
+    if (!(await registrationIsOpen(current))) {
       fail(409, 'Voter registration is closed. Contact the electoral committee if you need help.', 'registration_closed');
     }
     const body = await readJson(req);
@@ -696,12 +562,12 @@ async function handleApi(req, res, url) {
     const email = validateEmail(body.email);
     const matric = validateMatric(body.matric_number);
     const ip = req.socket.remoteAddress || '';
-    checkRegistrationLimit(ip);
+    await checkRegistrationLimit(ip);
     const identityHash = matricHash(matric);
     const voterId = randomCode('IVSSU');
     const password = randomVoterPassword();
-    const created = transaction(() => {
-      if (get('SELECT id FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE', [electionId, email])) {
+    const created = await transaction(async () => {
+      if (await get('SELECT id FROM voters WHERE election_id = ? AND lower(email) = lower(?)', [electionId, email])) {
         fail(409, 'An account already exists for this email address. Contact the committee if you need help.', 'email_registered');
       }
       return run(
@@ -742,8 +608,8 @@ async function handleApi(req, res, url) {
       const voterId = normalizeLegacyVoterCode(body.voter_id, 'Voter ID');
       const accessCode = normalizeLegacyVoterCode(body.access_code, 'Access code');
       identifier = `voter:${sha256(voterId)}`;
-      checkLoginLimit(identifier, ip);
-      voter = get(
+      await checkLoginLimit(identifier, ip);
+      voter = await get(
         'SELECT * FROM voters WHERE election_id = ? AND voter_key_hash = ?',
         [electionId, sha256(voterId)],
       );
@@ -755,9 +621,9 @@ async function handleApi(req, res, url) {
       const password = String(body.password || '').trim();
       if (password.length > 128) fail(400, 'The password is invalid.', 'bad_request');
       identifier = `voter:${sha256(email)}`;
-      checkLoginLimit(identifier, ip);
-      const matchingVoters = all(
-        'SELECT * FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE',
+      await checkLoginLimit(identifier, ip);
+      const matchingVoters = await all(
+        'SELECT * FROM voters WHERE election_id = ? AND lower(email) = lower(?)',
         [electionId, email],
       );
       voter = matchingVoters.length === 1 ? matchingVoters[0] : null;
@@ -767,7 +633,7 @@ async function handleApi(req, res, url) {
       const passwordMatches = crypto.timingSafeEqual(actual, expected);
       valid = Boolean(voter?.is_active && passwordFormatValid && passwordMatches);
     }
-    recordLogin(identifier, ip, valid);
+    await recordLogin(identifier, ip, valid);
     if (!valid) fail(401, 'Those voter credentials are not valid.', 'unauthorized');
     if (voter.registration_status === 'pending') {
       fail(403, 'Your registration is awaiting committee approval. Your credentials will work after approval.', 'registration_pending');
@@ -778,12 +644,12 @@ async function handleApi(req, res, url) {
 
     const token = crypto.randomBytes(32).toString('base64url');
     const expires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-    run('INSERT INTO voter_sessions (voter_id, token_hash, expires_at) VALUES (?, ?, ?)', [
+    await run('INSERT INTO voter_sessions (voter_id, token_hash, expires_at) VALUES (?, ?, ?)', [
       voter.id,
       sha256(token),
       expires,
     ]);
-    run('DELETE FROM voter_sessions WHERE julianday(expires_at) < julianday(?) OR revoked_at IS NOT NULL', [
+    await run('DELETE FROM voter_sessions WHERE julianday(expires_at) < julianday(?) OR revoked_at IS NOT NULL', [
       new Date().toISOString(),
     ]);
     res.setHeader('Set-Cookie', cookie('ivssu_voter', token, { maxAge: 30 * 60 }));
@@ -792,9 +658,9 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'GET' && pathname === '/api/voter/session') {
-    const session = identifySession(req, 'voter');
+    const session = await identifySession(req, 'voter');
     const voter = session
-      ? get(
+      ? await get(
           'SELECT id, name, election_id, is_active, registration_status FROM voters WHERE id = ?',
           [session.user_id],
         )
@@ -812,23 +678,23 @@ async function handleApi(req, res, url) {
       return;
     }
     req.voter = voter;
-    const current = election();
+    const current = await election();
     const hasVoted = Boolean(
-      get('SELECT id FROM participation WHERE election_id = ? AND voter_id = ?', [electionId, req.voter.id]),
+      await get('SELECT id FROM participation WHERE election_id = ? AND voter_id = ?', [electionId, req.voter.id]),
     );
     sendJson(res, 200, {
-      election: publicElection(current, false),
+      election: await publicElection(current, false),
       voter: { name: req.voter.name, has_voted: hasVoted },
     });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/voter/ballot') {
-    requireVoter(req);
+    await requireVoter(req);
     const body = await readJson(req);
-    const current = election();
-    if (electionStatus(current) !== 'open') fail(409, 'Voting is not open.', 'conflict');
-    const candidates = all(
+    const current = await election();
+    if ((await electionStatus(current)) !== 'open') fail(409, 'Voting is not open.', 'conflict');
+    const candidates = await all(
       `SELECT id, office FROM candidates
         WHERE election_id = ? AND screening_status = 'cleared'`,
       [electionId],
@@ -855,13 +721,13 @@ async function handleApi(req, res, url) {
     }
     if (Object.keys(choices).length !== offices.length) fail(400, 'Choose a candidate or abstain for every position.', 'bad_request');
 
-    transaction(() => {
-      const inserted = run(
+    await transaction(async () => {
+      const inserted = await run(
         'INSERT OR IGNORE INTO participation (election_id, voter_id) VALUES (?, ?)',
         [electionId, req.voter.id],
       );
       if (!inserted.changes) fail(409, 'A ballot has already been recorded for this voter.', 'conflict');
-      run('INSERT INTO ballots (election_id, choices_json) VALUES (?, ?)', [
+      await run('INSERT INTO ballots (election_id, choices_json) VALUES (?, ?)', [
         electionId,
         JSON.stringify(choices),
       ]);
@@ -872,7 +738,7 @@ async function handleApi(req, res, url) {
 
   if (method === 'POST' && pathname === '/api/voter/logout') {
     const token = parseCookies(req.headers.cookie).ivssu_voter;
-    if (token) run("UPDATE voter_sessions SET revoked_at = datetime('now') WHERE token_hash = ?", [sha256(token)]);
+    if (token) await run("UPDATE voter_sessions SET revoked_at = datetime('now') WHERE token_hash = ?", [sha256(token)]);
     res.setHeader('Set-Cookie', cookie('ivssu_voter', '', { clear: true }));
     sendJson(res, 200, { ok: true });
     return;
@@ -885,41 +751,41 @@ async function handleApi(req, res, url) {
     if (!email || !password) fail(400, 'Enter your committee email and password.', 'bad_request');
     const ip = req.socket.remoteAddress || '';
     const identifier = `admin:${sha256(email)}`;
-    checkLoginLimit(identifier, ip);
-    const admin = get('SELECT * FROM admins WHERE email = ? COLLATE NOCASE', [email]);
+    await checkLoginLimit(identifier, ip);
+    const admin = await get('SELECT * FROM admins WHERE lower(email) = lower(?)', [email]);
     const valid = Boolean(admin && verifyPassword(password, admin.password_hash));
-    recordLogin(identifier, ip, valid);
+    await recordLogin(identifier, ip, valid);
     if (!valid) {
-      if (!get('SELECT id FROM admins LIMIT 1')) {
+      if (!(await get('SELECT id FROM admins LIMIT 1'))) {
         fail(503, 'No admin account exists yet. Complete the committee account setup.', 'admin_setup');
       }
       fail(401, 'Those credentials are not right.', 'unauthorized');
     }
-    createAdminSession(res, admin);
+    await createAdminSession(res, admin);
     sendJson(res, 200, { admin: { name: admin.name, email: admin.email } });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/admin/setup') {
     const body = await readJson(req);
-    if (get('SELECT id FROM admins LIMIT 1')) {
+    if (await get('SELECT id FROM admins LIMIT 1')) {
       fail(409, 'An admin account already exists. Use the recovery form instead.', 'already_setup');
     }
     const account = validateAdminCredentials(body);
     consumeAdminRecoveryCode(body.setup_code);
     const passwordHash = hashPassword(account.password);
-    const admin = transaction(() => {
-      if (get('SELECT id FROM admins LIMIT 1')) {
+    const admin = await transaction(async () => {
+      if (await get('SELECT id FROM admins LIMIT 1')) {
         fail(409, 'An admin account already exists. Use the recovery form instead.', 'already_setup');
       }
-      const result = run(
+      const result = await run(
         'INSERT INTO admins (email, name, password_hash) VALUES (?, ?, ?)',
         [account.email, account.name, passwordHash],
       );
       return get('SELECT id, email, name FROM admins WHERE id = ?', [Number(result.lastInsertRowid)]);
     });
-    audit(admin.id, 'admin_setup', 'initial committee account created');
-    createAdminSession(res, admin);
+    await audit(admin.id, 'admin_setup', 'initial committee account created');
+    await createAdminSession(res, admin);
     sendJson(res, 201, { admin: { email: admin.email, name: admin.name } });
     return;
   }
@@ -929,61 +795,79 @@ async function handleApi(req, res, url) {
     const account = validateAdminCredentials(body);
     consumeAdminRecoveryCode(body.setup_code);
     const passwordHash = hashPassword(account.password);
-    const admin = transaction(() => {
-      const existing = get('SELECT id FROM admins ORDER BY id LIMIT 1');
+    const admin = await transaction(async () => {
+      const existing = await get('SELECT id FROM admins ORDER BY id LIMIT 1');
       if (!existing) fail(409, 'No admin account exists. Use the initial setup form instead.', 'not_setup');
-      const conflictingEmail = get('SELECT id FROM admins WHERE email = ? COLLATE NOCASE AND id <> ?', [
+      const conflictingEmail = await get('SELECT id FROM admins WHERE lower(email) = lower(?) AND id <> ?', [
         account.email,
         existing.id,
       ]);
       if (conflictingEmail) fail(409, 'That email address belongs to another admin account.', 'email_in_use');
-      run('UPDATE admins SET email = ?, name = ?, password_hash = ? WHERE id = ?', [
+      await run('UPDATE admins SET email = ?, name = ?, password_hash = ? WHERE id = ?', [
         account.email,
         account.name,
         passwordHash,
         existing.id,
       ]);
-      run(
+      await run(
         "UPDATE admin_sessions SET revoked_at = datetime('now') WHERE admin_id = ? AND revoked_at IS NULL",
         [existing.id],
       );
       return get('SELECT id, email, name FROM admins WHERE id = ?', [existing.id]);
     });
-    audit(admin.id, 'admin_recovery', 'committee account credentials reset');
-    createAdminSession(res, admin);
+    await audit(admin.id, 'admin_recovery', 'committee account credentials reset');
+    await createAdminSession(res, admin);
     sendJson(res, 200, { admin: { email: admin.email, name: admin.name } });
     return;
   }
 
   if (method === 'GET' && pathname === '/api/admin/session') {
-    const session = identifySession(req, 'admin');
-    const admin = session ? get('SELECT id, email, name FROM admins WHERE id = ?', [session.user_id]) : null;
+    const session = await identifySession(req, 'admin');
+    const admin = session ? await get('SELECT id, email, name FROM admins WHERE id = ?', [session.user_id]) : null;
     sendJson(res, 200, { admin });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/admin/logout') {
     const token = parseCookies(req.headers.cookie).ivssu_admin;
-    if (token) run("UPDATE admin_sessions SET revoked_at = datetime('now') WHERE token_hash = ?", [sha256(token)]);
+    if (token) await run("UPDATE admin_sessions SET revoked_at = datetime('now') WHERE token_hash = ?", [sha256(token)]);
     res.setHeader('Set-Cookie', cookie('ivssu_admin', '', { clear: true }));
     sendJson(res, 200, { ok: true });
     return;
   }
 
-  if (pathname.startsWith('/api/admin/')) requireAdmin(req);
+  if (pathname.startsWith('/api/admin/')) await requireAdmin(req);
 
   if (method === 'GET' && pathname === '/api/admin/election') {
-    const current = election();
-    const approved = get(
+    const current = await election();
+    const approved = (await get(
       "SELECT COUNT(*) AS count FROM voters WHERE election_id = ? AND is_active = 1 AND registration_status = 'approved'",
       [electionId],
-    ).count;
-    const registrations = get(
+    )).count;
+    const registrations = (await get(
       'SELECT COUNT(*) AS count FROM voters WHERE election_id = ?',
       [electionId],
-    ).count;
-    const voted = get('SELECT COUNT(*) AS count FROM participation WHERE election_id = ?', [electionId]).count;
-    const effectiveStatus = electionStatus(current);
+    )).count;
+    const voted = (await get('SELECT COUNT(*) AS count FROM participation WHERE election_id = ?', [electionId])).count;
+    const effectiveStatus = await electionStatus(current);
+    const candidates = await all(
+      'SELECT id, office, name, sort_order, screening_status FROM candidates WHERE election_id = ? ORDER BY sort_order',
+      [electionId],
+    );
+    const extraOffices = await all(
+      'SELECT DISTINCT office FROM candidates WHERE election_id = ? ORDER BY office',
+      [electionId],
+    );
+    const voters = await all(
+      `SELECT id, name, email, matric_ciphertext, registration_status, is_active, created_at
+         FROM voters WHERE election_id = ? ORDER BY id DESC`,
+      [electionId],
+    );
+    const pending = (await get(
+      "SELECT COUNT(*) AS count FROM voters WHERE election_id = ? AND registration_status = 'pending'",
+      [electionId],
+    )).count;
+    const results = effectiveStatus === 'closed' ? await electionResults(electionId) : null;
     sendJson(res, 200, {
       admin: req.admin,
       election: {
@@ -992,26 +876,14 @@ async function handleApi(req, res, url) {
         organization: current.organization,
         status: effectiveStatus,
         starts_at: current.starts_at,
-        registration_open: registrationIsOpen(current),
+        registration_open: await registrationIsOpen(current),
         registration_closes_at: current.registration_closes_at,
         voting_starts_at: current.voting_starts_at,
         voting_closes_at: current.voting_closes_at,
       },
-      candidates: all('SELECT id, office, name, sort_order, screening_status FROM candidates WHERE election_id = ? ORDER BY sort_order', [
-        electionId,
-      ]),
-      offices: [
-        ...new Set([
-          ...officialOffices,
-          ...all('SELECT DISTINCT office FROM candidates WHERE election_id = ? ORDER BY office', [electionId])
-            .map((candidate) => candidate.office),
-        ]),
-      ],
-      voters: all(
-        `SELECT id, name, email, matric_ciphertext, registration_status, is_active, created_at
-           FROM voters WHERE election_id = ? ORDER BY id DESC`,
-        [electionId],
-      ).map((voter) => ({
+      candidates,
+      offices: [...new Set([...officialOffices, ...extraOffices.map((candidate) => candidate.office)])],
+      voters: voters.map((voter) => ({
         ...voter,
         matric_number: decryptMatric(voter.matric_ciphertext),
         matric_ciphertext: undefined,
@@ -1020,14 +892,11 @@ async function handleApi(req, res, url) {
       stats: {
         eligible: approved,
         registrations,
-        pending: get(
-          "SELECT COUNT(*) AS count FROM voters WHERE election_id = ? AND registration_status = 'pending'",
-          [electionId],
-        ).count,
+        pending,
         voted,
         turnout: approved ? Math.round((voted / approved) * 1000) / 10 : 0,
       },
-      results: effectiveStatus === 'closed' ? electionResults(electionId) : null,
+      results,
     });
     return;
   }
@@ -1037,39 +906,39 @@ async function handleApi(req, res, url) {
     if (body.confirmation !== 'RESET ELECTION') {
       fail(400, 'Type RESET ELECTION exactly to confirm the reset.', 'confirmation_required');
     }
-    const admin = get('SELECT password_hash FROM admins WHERE id = ?', [req.admin.id]);
+    const admin = await get('SELECT password_hash FROM admins WHERE id = ?', [req.admin.id]);
     if (!admin || !verifyPassword(body.password, admin.password_hash)) {
       fail(401, 'The committee password is incorrect.', 'unauthorized');
     }
-    const current = election();
-    if (electionStatus(current) === 'open') {
+    const current = await election();
+    if ((await electionStatus(current)) === 'open') {
       fail(409, 'Election data cannot be reset while voting is open.', 'conflict');
     }
-    transaction(() => {
-      run('DELETE FROM ballots WHERE election_id = ?', [electionId]);
-      run('DELETE FROM participation WHERE election_id = ?', [electionId]);
-      run('DELETE FROM voter_sessions WHERE voter_id IN (SELECT id FROM voters WHERE election_id = ?)', [
+    await transaction(async () => {
+      await run('DELETE FROM ballots WHERE election_id = ?', [electionId]);
+      await run('DELETE FROM participation WHERE election_id = ?', [electionId]);
+      await run('DELETE FROM voter_sessions WHERE voter_id IN (SELECT id FROM voters WHERE election_id = ?)', [
         electionId,
       ]);
-      run('DELETE FROM voters WHERE election_id = ?', [electionId]);
-      run('DELETE FROM candidates WHERE election_id = ?', [electionId]);
-      initialCandidates.forEach(([office, name], index) => {
-        run(
+      await run('DELETE FROM voters WHERE election_id = ?', [electionId]);
+      await run('DELETE FROM candidates WHERE election_id = ?', [electionId]);
+      for (const [index, [office, name]] of initialCandidates.entries()) {
+        await run(
           'INSERT INTO candidates (election_id, office, name, sort_order, screening_status) VALUES (?, ?, ?, ?, ?)',
           [electionId, office, name, index + 1, 'pending'],
         );
-      });
-      run('DELETE FROM login_attempts');
-      run('DELETE FROM registration_attempts');
-      run('DELETE FROM audit_log');
-      run(
+      }
+      await run('DELETE FROM login_attempts');
+      await run('DELETE FROM registration_attempts');
+      await run('DELETE FROM audit_log');
+      await run(
         `UPDATE elections
             SET status = 'draft', registration_open = 1, registration_closes_at = NULL,
                 voting_starts_at = NULL, voting_closes_at = NULL, opened_at = NULL, closed_at = NULL
           WHERE id = ?`,
         [electionId],
       );
-      audit(req.admin.id, 'election_reset', 'test/election data cleared; admin accounts and sessions retained');
+      await audit(req.admin.id, 'election_reset', 'test/election data cleared; admin accounts and sessions retained');
     });
     sendJson(res, 200, { ok: true, status: 'draft', candidates_restored: initialCandidates.length });
     return;
@@ -1077,8 +946,8 @@ async function handleApi(req, res, url) {
 
   if (method === 'PATCH' && pathname === '/api/admin/election/schedule') {
     const body = await readJson(req);
-    const current = election();
-    if (electionStatus(current) !== 'draft') {
+    const current = await election();
+    if ((await electionStatus(current)) !== 'draft') {
       fail(409, 'Election timing cannot be changed after voting begins or closes.', 'conflict');
     }
     if (current.status === 'closed') fail(409, 'A closed election cannot be changed.', 'conflict');
@@ -1108,7 +977,7 @@ async function handleApi(req, res, url) {
     ) {
       fail(400, 'Registration must close before voting starts.', 'bad_request');
     }
-    run(
+    await run(
       `UPDATE elections
           SET registration_open = ?, registration_closes_at = ?,
               voting_starts_at = ?, voting_closes_at = ?
@@ -1121,7 +990,7 @@ async function handleApi(req, res, url) {
         electionId,
       ],
     );
-    audit(req.admin.id, 'election_schedule', 'election and registration schedule updated');
+    await audit(req.admin.id, 'election_schedule', 'election and registration schedule updated');
     sendJson(res, 200, {
       ok: true,
       registration_open: Boolean(body.registration_open),
@@ -1133,28 +1002,28 @@ async function handleApi(req, res, url) {
   }
 
   if (method === 'POST' && pathname === '/api/admin/candidates') {
-    const current = election();
-    if (electionStatus(current) !== 'draft') {
+    const current = await election();
+    if ((await electionStatus(current)) !== 'draft') {
       fail(409, 'Candidates cannot be changed after voting begins.', 'conflict');
     }
     const body = await readJson(req);
     const name = validateName(body.name, 'Candidate name');
-    const office = validateCandidateOffice(body.office);
-    if (get('SELECT id FROM candidates WHERE election_id = ? AND office = ? AND name = ? COLLATE NOCASE', [
+    const office = await validateCandidateOffice(body.office);
+    if (await get('SELECT id FROM candidates WHERE election_id = ? AND office = ? AND lower(name) = lower(?)', [
       electionId,
       office,
       name,
     ])) {
       fail(409, 'That candidate is already listed for this position.', 'conflict');
     }
-    const order = get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM candidates WHERE election_id = ?', [
+    const order = (await get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM candidates WHERE election_id = ?', [
       electionId,
-    ]).next;
-    const result = run(
+    ])).next;
+    const result = await run(
       'INSERT INTO candidates (election_id, office, name, sort_order, screening_status) VALUES (?, ?, ?, ?, ?)',
       [electionId, office, name, order, 'pending'],
     );
-    audit(req.admin.id, 'candidate_added', `${name} nominated for ${office}`);
+    await audit(req.admin.id, 'candidate_added', `${name} nominated for ${office}`);
     sendJson(res, 201, {
       candidate: {
         id: Number(result.lastInsertRowid),
@@ -1169,48 +1038,48 @@ async function handleApi(req, res, url) {
 
   const candidateMatch = pathname.match(/^\/api\/admin\/candidates\/(\d+)$/);
   if (candidateMatch && method === 'PATCH') {
-    const current = election();
-    if (electionStatus(current) !== 'draft') {
+    const current = await election();
+    if ((await electionStatus(current)) !== 'draft') {
       fail(409, 'Candidates cannot be changed after voting begins.', 'conflict');
     }
     const body = await readJson(req);
     const candidateId = Number(candidateMatch[1]);
-    const candidate = get('SELECT id FROM candidates WHERE id = ? AND election_id = ?', [
+    const candidate = await get('SELECT id FROM candidates WHERE id = ? AND election_id = ?', [
       candidateId,
       electionId,
     ]);
     if (!candidate) fail(404, 'Candidate not found.', 'not_found');
     const name = validateName(body.name, 'Candidate name');
-    const office = validateCandidateOffice(body.office);
-    if (get(
+    const office = await validateCandidateOffice(body.office);
+    if (await get(
       `SELECT id FROM candidates
-        WHERE election_id = ? AND office = ? AND name = ? COLLATE NOCASE AND id <> ?`,
+        WHERE election_id = ? AND office = ? AND lower(name) = lower(?) AND id <> ?`,
       [electionId, office, name, candidateId],
     )) {
       fail(409, 'That candidate is already listed for this position.', 'conflict');
     }
-    run('UPDATE candidates SET office = ?, name = ? WHERE id = ?', [office, name, candidateId]);
-    audit(req.admin.id, 'candidate_updated', `candidate ${candidateId} updated`);
+    await run('UPDATE candidates SET office = ?, name = ? WHERE id = ?', [office, name, candidateId]);
+    await audit(req.admin.id, 'candidate_updated', `candidate ${candidateId} updated`);
     sendJson(res, 200, { ok: true });
     return;
   }
 
   if (candidateMatch && method === 'DELETE') {
-    const current = election();
-    if (electionStatus(current) !== 'draft') {
+    const current = await election();
+    if ((await electionStatus(current)) !== 'draft') {
       fail(409, 'Candidates cannot be changed after voting begins.', 'conflict');
     }
     const candidateId = Number(candidateMatch[1]);
-    const removed = run('DELETE FROM candidates WHERE id = ? AND election_id = ?', [candidateId, electionId]);
+    const removed = await run('DELETE FROM candidates WHERE id = ? AND election_id = ?', [candidateId, electionId]);
     if (!removed.changes) fail(404, 'Candidate not found.', 'not_found');
-    audit(req.admin.id, 'candidate_removed', `candidate ${candidateId} removed`);
+    await audit(req.admin.id, 'candidate_removed', `candidate ${candidateId} removed`);
     sendJson(res, 200, { ok: true });
     return;
   }
 
   const approvalMatch = pathname.match(/^\/api\/admin\/voters\/(\d+)\/approval$/);
   if (approvalMatch && method === 'PATCH') {
-    if (electionStatus(election()) !== 'draft') {
+    if ((await electionStatus(await election())) !== 'draft') {
       fail(409, 'Registration approvals close when voting begins.', 'conflict');
     }
     const body = await readJson(req);
@@ -1218,20 +1087,20 @@ async function handleApi(req, res, url) {
       fail(400, 'Choose approved or rejected.', 'bad_request');
     }
     const voterId = Number(approvalMatch[1]);
-    const changed = run(
+    const changed = await run(
       `UPDATE voters SET registration_status = ?, is_active = ?
         WHERE id = ? AND election_id = ? AND registration_status = 'pending'`,
       [body.status, body.status === 'approved' ? 1 : 0, voterId, electionId],
     );
     if (!changed.changes) fail(404, 'Pending registration not found.', 'not_found');
-    audit(req.admin.id, `voter_registration_${body.status}`, `registration ${voterId}`);
+    await audit(req.admin.id, `voter_registration_${body.status}`, `registration ${voterId}`);
     sendJson(res, 200, { ok: true, status: body.status });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/admin/voters') {
     const body = await readJson(req);
-    if (electionStatus(election()) !== 'draft') fail(409, 'The voter register is locked after voting opens.', 'conflict');
+    if ((await electionStatus(await election())) !== 'draft') fail(409, 'The voter register is locked after voting opens.', 'conflict');
     if (!Array.isArray(body.members) || !body.members.length || body.members.length > 250) {
       fail(400, 'Enter between 1 and 250 eligible members.', 'bad_request');
     }
@@ -1247,13 +1116,13 @@ async function handleApi(req, res, url) {
       fail(409, 'An email address appears more than once in this batch.', 'conflict');
     }
     const credentials = [];
-    transaction(() => {
+    await transaction(async () => {
       for (const member of members) {
-        if (get('SELECT id FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE', [electionId, member.email])) {
+        if (await get('SELECT id FROM voters WHERE election_id = ? AND lower(email) = lower(?)', [electionId, member.email])) {
           fail(409, 'An account already exists for an email address in this list.', 'email_registered');
         }
         const password = randomVoterPassword();
-        const result = run(
+        const result = await run(
           `INSERT OR IGNORE INTO voters
             (election_id, name, email, matric_hash, matric_ciphertext,
              voter_key_hash, access_hash, registration_status, created_by)
@@ -1273,7 +1142,7 @@ async function handleApi(req, res, url) {
         credentials.push({ name: member.name, email: member.email, password });
       }
     });
-    audit(req.admin.id, 'voters_issued', `${credentials.length} voter credential(s)`);
+    await audit(req.admin.id, 'voters_issued', `${credentials.length} voter credential(s)`);
     sendJson(res, 201, { credentials });
     return;
   }
@@ -1281,16 +1150,16 @@ async function handleApi(req, res, url) {
   const screeningMatch = pathname.match(/^\/api\/admin\/candidates\/(\d+)\/screening$/);
   if (method === 'PATCH' && screeningMatch) {
     const body = await readJson(req);
-    if (electionStatus(election()) !== 'draft') fail(409, 'Screening is locked after voting opens.', 'conflict');
+    if ((await electionStatus(await election())) !== 'draft') fail(409, 'Screening is locked after voting opens.', 'conflict');
     if (!['pending', 'cleared', 'disqualified'].includes(body.status)) {
       fail(400, 'Choose pending, cleared, or disqualified.', 'bad_request');
     }
-    const changed = run(
+    const changed = await run(
       'UPDATE candidates SET screening_status = ? WHERE id = ? AND election_id = ?',
       [body.status, Number(screeningMatch[1]), electionId],
     );
     if (!changed.changes) fail(404, 'Candidate not found.', 'not_found');
-    audit(req.admin.id, 'candidate_screening', `candidate ${screeningMatch[1]}: ${body.status}`);
+    await audit(req.admin.id, 'candidate_screening', `candidate ${screeningMatch[1]}: ${body.status}`);
     sendJson(res, 200, { ok: true, status: body.status });
     return;
   }
@@ -1298,42 +1167,42 @@ async function handleApi(req, res, url) {
   const voterMatch = pathname.match(/^\/api\/admin\/voters\/(\d+)$/);
   if (method === 'PATCH' && voterMatch) {
     const body = await readJson(req);
-    if (electionStatus(election()) !== 'draft') fail(409, 'The voter register is locked after voting opens.', 'conflict');
+    if ((await electionStatus(await election())) !== 'draft') fail(409, 'The voter register is locked after voting opens.', 'conflict');
     if (typeof body.active !== 'boolean') fail(400, 'Active must be true or false.', 'bad_request');
-    const changed = run(
+    const changed = await run(
       'UPDATE voters SET is_active = ? WHERE id = ? AND election_id = ?',
       [body.active ? 1 : 0, Number(voterMatch[1]), electionId],
     );
     if (!changed.changes) fail(404, 'Voter not found.', 'not_found');
-    audit(req.admin.id, 'voter_status', `credential ${voterMatch[1]} ${body.active ? 'enabled' : 'revoked'}`);
+    await audit(req.admin.id, 'voter_status', `credential ${voterMatch[1]} ${body.active ? 'enabled' : 'revoked'}`);
     sendJson(res, 200, { ok: true, active: body.active });
     return;
   }
 
   if (method === 'PATCH' && pathname === '/api/admin/election/status') {
     const body = await readJson(req);
-    const current = election();
+    const current = await election();
     if (body.status === 'open') {
-      if (electionStatus(current) !== 'draft') fail(409, 'Only a draft election can be opened.', 'conflict');
-      const readinessError = electionReadinessError();
+      if ((await electionStatus(current)) !== 'draft') fail(409, 'Only a draft election can be opened.', 'conflict');
+      const readinessError = await electionReadinessError();
       if (readinessError) fail(409, readinessError, 'conflict');
       const closesAt = current.voting_closes_at;
       if (closesAt && Date.parse(closesAt) <= Date.now()) {
         fail(409, 'The scheduled voting close time has passed.', 'conflict');
       }
-      run(
+      await run(
         `UPDATE elections
             SET status = 'open', voting_starts_at = ?, opened_at = datetime('now')
           WHERE id = ?`,
         [new Date().toISOString(), electionId],
       );
     } else if (body.status === 'closed') {
-      if (electionStatus(current) !== 'open') fail(409, 'Only an open election can be closed.', 'conflict');
-      run("UPDATE elections SET status = 'closed', closed_at = datetime('now') WHERE id = ?", [electionId]);
+      if ((await electionStatus(current)) !== 'open') fail(409, 'Only an open election can be closed.', 'conflict');
+      await run("UPDATE elections SET status = 'closed', closed_at = datetime('now') WHERE id = ?", [electionId]);
     } else {
       fail(400, 'Election status must be open or closed.', 'bad_request');
     }
-    audit(req.admin.id, 'election_status', `election ${body.status}`);
+    await audit(req.admin.id, 'election_status', `election ${body.status}`);
     sendJson(res, 200, { ok: true, status: body.status });
     return;
   }
@@ -1410,8 +1279,8 @@ server.listen(port, host, () => {
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
-    server.close(() => {
-      db.close();
+    server.close(async () => {
+      await database.close();
       process.exit(0);
     });
   });

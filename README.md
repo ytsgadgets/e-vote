@@ -39,15 +39,39 @@ server startup logs. The code expires after 30 minutes and is consumed when
 used. To recover a forgotten admin password, restart the service and use the
 new one-time recovery code from its startup logs. Restrict access to those logs.
 
-The app does not clear the database during startup. The SQLite database is
-stored under `DATA_DIR` (by default, `./data`), so persistence depends on that
-directory being on persistent storage. **Render free services have an ephemeral
-filesystem and no persistent disk; this SQLite database can be lost on a
-restart or redeploy.** Before using the election for real voting, attach a
-persistent disk on a supported plan or migrate to an external persistent
-database. Keep `DATA_DIR` pointed at the same storage location. The dashboard's
-test-data reset is a separate manual action that requires the admin password
-and explicit confirmation.
+The app does not clear the database during startup. Locally it uses SQLite
+under `DATA_DIR` (by default, `./data`). For Render Free, use Supabase
+PostgreSQL by setting `DATABASE_URL`; the app selects PostgreSQL when this
+variable is set and refuses to fall back to ephemeral SQLite on Render. The
+dashboard's test-data reset is a separate manual action that requires the
+admin password and explicit confirmation.
+
+### Supabase PostgreSQL setup
+
+Create a dedicated Supabase project, then copy its PostgreSQL connection string
+from **Connect**. For a persistent Render backend on an IPv4-only network,
+choose the Supabase **Session pooler** connection method. Add the full string
+as the Render service's `DATABASE_URL` environment variable; keep it secret and
+never put it in frontend code or commit it. The app creates its schema and
+seeds the election on first start, and subsequent deploys use that same
+database.
+
+Supabase Free projects may pause after a week of inactivity and do not include
+downloadable database backups. Take and verify your own backups before relying
+on it for an election. Supabase lists current limits in its
+[pricing documentation](https://supabase.com/pricing).
+
+Changing to Supabase does not recover a database Render has already discarded.
+Without a backup of the old SQLite file, the old admin account and election
+data cannot be imported; the new Supabase database will need admin setup once.
+After that, keep the same `DATABASE_URL` across deploys to retain its data.
+
+### Render persistent-disk alternative
+
+Render's free web service plan does not provide persistent disks. To keep
+SQLite instead, upgrade the service to a plan that supports disks, add a disk
+with mount path `/var/data`, and set `DATA_DIR` to exactly `/var/data`. Confirm
+the startup log reports `Database: /var/data/ivssu-election.sqlite`.
 
 ### Render persistent-disk setup
 

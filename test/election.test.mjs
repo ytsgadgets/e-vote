@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -168,8 +170,22 @@ try {
   });
   assert.equal(registration.status, 201);
   assert.equal(registration.data.status, 'pending');
-  assert.ok(registration.data.credentials.voter_id);
-  assert.ok(registration.data.credentials.access_code);
+  assert.equal(registration.data.credentials.email, 'chika@example.test');
+  assert.match(registration.data.credentials.password, /^\d{45}$/);
+  const duplicateEmailRegistration = await call(base, '/api/voter/register', {
+    method: 'POST',
+    body: {
+      name: 'Duplicate Email',
+      email: 'CHIKA@example.test',
+      matric_number: 'SSU/2024/009',
+    },
+  });
+  assert.equal(duplicateEmailRegistration.status, 409);
+  const malformedPasswordLogin = await call(base, '/api/voter/login', {
+    method: 'POST',
+    body: { email: 'chika@example.test', password: '12345' },
+  });
+  assert.equal(malformedPasswordLogin.status, 401);
   const duplicateRegistration = await call(base, '/api/voter/register', {
     method: 'POST',
     body: {
@@ -275,20 +291,23 @@ try {
     method: 'POST',
     body: {
       members: [
-        { name: 'Ada Member', matric_number: 'SSU/2024/001' },
-        { name: 'Bola Member', matric_number: 'SSU/2024/002' },
+        { name: 'Ada Member', matric_number: 'SSU/2024/001', email: 'ada@example.test' },
+        { name: 'Bola Member', matric_number: 'SSU/2024/002', email: 'bola@example.test' },
       ],
     },
     jar: admin,
   });
   assert.equal(issue.status, 201, JSON.stringify(issue.data));
   const [ada, bola] = issue.data.credentials;
-  assert.notEqual(ada.voter_id, bola.voter_id);
-  assert.notEqual(ada.access_code, bola.access_code);
+  assert.equal(ada.email, 'ada@example.test');
+  assert.equal(bola.email, 'bola@example.test');
+  assert.match(ada.password, /^\d{45}$/);
+  assert.match(bola.password, /^\d{45}$/);
+  assert.notEqual(ada.password, bola.password);
 
   const duplicateMatric = await call(base, '/api/admin/voters', {
     method: 'POST',
-    body: { members: [{ name: 'Ada Duplicate', matric_number: 'ssu/2024/001' }] },
+    body: { members: [{ name: 'Ada Duplicate', matric_number: 'ssu/2024/001', email: 'ada-duplicate@example.test' }] },
     jar: admin,
   });
   assert.equal(duplicateMatric.status, 409);
@@ -390,7 +409,7 @@ try {
 
   const voterLogin = await call(base, '/api/voter/login', {
     method: 'POST',
-    body: { voter_id: ada.voter_id, access_code: ada.access_code },
+    body: { email: ada.email, password: ada.password },
     jar: firstVoter,
   });
   assert.equal(voterLogin.status, 200);
@@ -418,7 +437,7 @@ try {
 
   const secondLogin = await call(base, '/api/voter/login', {
     method: 'POST',
-    body: { voter_id: bola.voter_id, access_code: bola.access_code },
+    body: { email: bola.email, password: bola.password },
     jar: secondVoter,
   });
   assert.equal(secondLogin.status, 200);
@@ -462,6 +481,48 @@ try {
     ).status,
     409,
   );
+  const legacyVoterId = 'IVSSU-OLD-1234-5678';
+  const legacyAccessCode = 'ACCESS-OLD-1234-5678';
+  const hashCode = (value) => createHash('sha256').update(value).digest('hex');
+  const testDb = new DatabaseSync(path.join(temp, 'data', 'ivssu-election.sqlite'));
+  try {
+    const legacyUpdate = testDb.prepare(
+      'UPDATE voters SET email = ?, voter_key_hash = ?, access_hash = ? WHERE email = ?',
+    ).run('', hashCode(legacyVoterId), hashCode(legacyAccessCode), bola.email);
+    assert.equal(legacyUpdate.changes, 1);
+  } finally {
+    testDb.close();
+  }
+  assert.equal((await call(base, '/api/voter/login', {
+    method: 'POST',
+    body: { voter_id: legacyVoterId, access_code: legacyAccessCode },
+  })).status, 200, 'previously issued voter credentials must remain usable');
+  console.log('PASS — previously issued voter credentials remain usable after the auth update');
+  const failedReset = await call(base, '/api/admin/election/reset', {
+    method: 'POST',
+    body: { password: 'WrongPassword2026!', confirmation: 'RESET ELECTION' },
+    jar: admin,
+  });
+  assert.equal(failedReset.status, 401);
+  assert.equal((await call(base, '/api/election')).data.election.status, 'closed');
+  const reset = await call(base, '/api/admin/election/reset', {
+    method: 'POST',
+    body: { password: 'TestAdmin2026!Secure', confirmation: 'RESET ELECTION' },
+    jar: admin,
+  });
+  assert.equal(reset.status, 200);
+  const resetElection = await call(base, '/api/election');
+  assert.equal(resetElection.data.election.status, 'draft');
+  assert.equal(resetElection.data.election.registration_open, true);
+  assert.equal(resetElection.data.election.voting_starts_at, null);
+  assert.equal(resetElection.data.election.results, null);
+  assert.equal(resetElection.data.election.candidates.length, 7);
+  assert.ok(resetElection.data.election.candidates.every((candidate) => candidate.screening_status === 'pending'));
+  const resetAdminData = await call(base, '/api/admin/election', { jar: admin });
+  assert.equal(resetAdminData.data.voters.length, 0);
+  assert.equal(resetAdminData.data.stats.voted, 0);
+  assert.equal((await call(base, '/api/admin/session', { jar: admin })).data.admin.email, 'committee@example.test');
+  assert.equal((await call(base, '/api/voter/session', { jar: firstVoter })).data.voter, null);
 
   console.log('PASS — public election is seeded and held in draft');
   console.log('PASS — first admin setup requires a one-time code and creates a secure session');
@@ -469,6 +530,7 @@ try {
   console.log('PASS — scheduled registration closure and automatic voting start');
   console.log('PASS — duplicate/invalid ballot refusal and single-ballot database rule');
   console.log('PASS — abstentions, turnout and results publication after close');
+  console.log('PASS — guarded data reset removes election data while preserving admin access');
 
   const previousProcess = serverProcess;
   previousProcess.kill();
@@ -502,6 +564,10 @@ try {
   );
   assert.ok(recoveryCodeMatch, 'restarted server should issue a new recovery code');
   assert.equal((await call(recoveryBase, '/api/admin/setup-status')).data.setup_required, false);
+  assert.equal((await call(recoveryBase, '/api/admin/login', {
+    method: 'POST',
+    body: { email: 'committee@example.test', password: 'TestAdmin2026!Secure' },
+  })).status, 200, 'restarting the app must preserve the existing admin account');
   const recovered = await call(recoveryBase, '/api/admin/recover', {
     method: 'POST',
     body: {
@@ -524,6 +590,7 @@ try {
     method: 'POST',
     body: { email: 'recovered@example.test', password: 'RecoveredAdmin2026!Secure' },
   })).status, 200);
+  console.log('PASS — app restart preserves the existing admin account');
   console.log('PASS — one-time recovery resets the existing admin and revokes prior credentials');
 } catch (error) {
   console.error(error);

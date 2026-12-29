@@ -324,6 +324,17 @@ function randomCode(prefix, groups = 3, width = 4) {
   return `${prefix}-${parts.join('-')}`;
 }
 
+function randomVoterPassword() {
+  let password = '';
+  while (password.length < 45) {
+    for (const byte of crypto.randomBytes(56)) {
+      if (byte < 250) password += String(byte % 10);
+      if (password.length === 45) return password;
+    }
+  }
+  return password;
+}
+
 function parseCookies(header = '') {
   const cookies = {};
   for (const part of header.split(';')) {
@@ -558,6 +569,22 @@ function validateName(value, field) {
   return name;
 }
 
+function validateEmail(value) {
+  const email = String(value || '').trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    fail(400, 'Enter a valid email address.', 'bad_request');
+  }
+  return email;
+}
+
+function normalizeLegacyVoterCode(value, field) {
+  const code = String(value || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!code || code.length > 80 || !/^[A-Z0-9-]+$/.test(code)) {
+    fail(400, `${field} is required.`, 'bad_request');
+  }
+  return code;
+}
+
 function validateCandidateOffice(value) {
   const office = validateName(value, 'Position');
   const officialOffice = officialOffices.find((candidateOffice) => candidateOffice.toLowerCase() === office.toLowerCase());
@@ -586,14 +613,6 @@ function parseScheduleTime(value, field) {
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) fail(400, `${field} is invalid.`, 'bad_request');
   return new Date(timestamp).toISOString();
-}
-
-function normalizeCode(value, field) {
-  const code = String(value || '').trim().toUpperCase().replace(/\s+/g, '');
-  if (!code || code.length > 80 || !/^[A-Z0-9-]+$/.test(code)) {
-    fail(400, `${field} is required.`, 'bad_request');
-  }
-  return code;
 }
 
 function recordLogin(identifier, ip, success) {
@@ -681,18 +700,18 @@ async function handleApi(req, res, url) {
     }
     const body = await readJson(req);
     const name = validateName(body.name, 'Full name');
-    const email = String(body.email || '').trim().toLowerCase();
-    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
-      fail(400, 'Enter a valid email address.', 'bad_request');
-    }
+    const email = validateEmail(body.email);
     const matric = validateMatric(body.matric_number);
     const ip = req.socket.remoteAddress || '';
     checkRegistrationLimit(ip);
     const identityHash = matricHash(matric);
     const voterId = randomCode('IVSSU');
-    const accessCode = randomCode('ACCESS', 4, 5);
-    const created = transaction(() =>
-      run(
+    const password = randomVoterPassword();
+    const created = transaction(() => {
+      if (get('SELECT id FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE', [electionId, email])) {
+        fail(409, 'An account already exists for this email address. Contact the committee if you need help.', 'email_registered');
+      }
+      return run(
         `INSERT OR IGNORE INTO voters
           (election_id, name, email, matric_hash, matric_ciphertext,
            voter_key_hash, access_hash, registration_status, is_active)
@@ -704,36 +723,57 @@ async function handleApi(req, res, url) {
           identityHash,
           encryptMatric(matric),
           sha256(voterId),
-          sha256(accessCode),
+          sha256(password),
         ],
-      ),
-    );
+      );
+    });
     if (!created.changes) {
       fail(409, 'A registration already exists for this student number. Contact the committee if you need help.', 'already_registered');
     }
     sendJson(res, 201, {
       status: 'pending',
-      message: 'Your registration is awaiting committee approval. Save these voter credentials; they are shown only once.',
-      credentials: { voter_id: voterId, access_code: accessCode },
+      message: 'Your registration is awaiting committee approval. Save your email and 45-digit password; the password is shown only once.',
+      credentials: { email, password },
     });
     return;
   }
 
   if (method === 'POST' && pathname === '/api/voter/login') {
     const body = await readJson(req);
-    const voterId = normalizeCode(body.voter_id, 'Voter ID');
-    const accessCode = normalizeCode(body.access_code, 'Access code');
     const ip = req.socket.remoteAddress || '';
-    const identifier = `voter:${sha256(voterId)}`;
-    checkLoginLimit(identifier, ip);
-    const voter = get(
-      'SELECT * FROM voters WHERE election_id = ? AND voter_key_hash = ?',
-      [electionId, sha256(voterId)],
-    );
-    const actual = Buffer.from(sha256(accessCode));
-    const expected = Buffer.from(voter?.access_hash || sha256('invalid-access-code'));
-    const correctCode = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
-    const valid = Boolean(voter?.is_active && correctCode);
+    const legacyLogin = body.voter_id !== undefined || body.access_code !== undefined;
+    let identifier;
+    let voter;
+    let valid;
+    if (legacyLogin) {
+      const voterId = normalizeLegacyVoterCode(body.voter_id, 'Voter ID');
+      const accessCode = normalizeLegacyVoterCode(body.access_code, 'Access code');
+      identifier = `voter:${sha256(voterId)}`;
+      checkLoginLimit(identifier, ip);
+      voter = get(
+        'SELECT * FROM voters WHERE election_id = ? AND voter_key_hash = ?',
+        [electionId, sha256(voterId)],
+      );
+      const actual = Buffer.from(sha256(accessCode));
+      const expected = Buffer.from(voter?.access_hash || sha256('invalid-access-code'));
+      valid = Boolean(voter?.is_active && crypto.timingSafeEqual(actual, expected));
+    } else {
+      const email = validateEmail(body.email);
+      const password = String(body.password || '').trim();
+      if (password.length > 128) fail(400, 'The password is invalid.', 'bad_request');
+      identifier = `voter:${sha256(email)}`;
+      checkLoginLimit(identifier, ip);
+      const matchingVoters = all(
+        'SELECT * FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE',
+        [electionId, email],
+      );
+      voter = matchingVoters.length === 1 ? matchingVoters[0] : null;
+      const passwordFormatValid = /^\d{45}$/.test(password);
+      const actual = Buffer.from(sha256(password));
+      const expected = Buffer.from(voter?.access_hash || sha256('invalid-voter-password'));
+      const passwordMatches = crypto.timingSafeEqual(actual, expected);
+      valid = Boolean(voter?.is_active && passwordFormatValid && passwordMatches);
+    }
     recordLogin(identifier, ip, valid);
     if (!valid) fail(401, 'Those voter credentials are not valid.', 'unauthorized');
     if (voter.registration_status === 'pending') {
@@ -999,6 +1039,49 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (method === 'POST' && pathname === '/api/admin/election/reset') {
+    const body = await readJson(req);
+    if (body.confirmation !== 'RESET ELECTION') {
+      fail(400, 'Type RESET ELECTION exactly to confirm the reset.', 'confirmation_required');
+    }
+    const admin = get('SELECT password_hash FROM admins WHERE id = ?', [req.admin.id]);
+    if (!admin || !verifyPassword(body.password, admin.password_hash)) {
+      fail(401, 'The committee password is incorrect.', 'unauthorized');
+    }
+    const current = election();
+    if (electionStatus(current) === 'open') {
+      fail(409, 'Election data cannot be reset while voting is open.', 'conflict');
+    }
+    transaction(() => {
+      run('DELETE FROM ballots WHERE election_id = ?', [electionId]);
+      run('DELETE FROM participation WHERE election_id = ?', [electionId]);
+      run('DELETE FROM voter_sessions WHERE voter_id IN (SELECT id FROM voters WHERE election_id = ?)', [
+        electionId,
+      ]);
+      run('DELETE FROM voters WHERE election_id = ?', [electionId]);
+      run('DELETE FROM candidates WHERE election_id = ?', [electionId]);
+      initialCandidates.forEach(([office, name], index) => {
+        run(
+          'INSERT INTO candidates (election_id, office, name, sort_order, screening_status) VALUES (?, ?, ?, ?, ?)',
+          [electionId, office, name, index + 1, 'pending'],
+        );
+      });
+      run('DELETE FROM login_attempts');
+      run('DELETE FROM registration_attempts');
+      run('DELETE FROM audit_log');
+      run(
+        `UPDATE elections
+            SET status = 'draft', registration_open = 1, registration_closes_at = NULL,
+                voting_starts_at = NULL, voting_closes_at = NULL, opened_at = NULL, closed_at = NULL
+          WHERE id = ?`,
+        [electionId],
+      );
+      audit(req.admin.id, 'election_reset', 'test/election data cleared; admin accounts and sessions retained');
+    });
+    sendJson(res, 200, { ok: true, status: 'draft', candidates_restored: initialCandidates.length });
+    return;
+  }
+
   if (method === 'PATCH' && pathname === '/api/admin/election/schedule') {
     const body = await readJson(req);
     const current = election();
@@ -1161,33 +1244,40 @@ async function handleApi(req, res, url) {
     }
     const members = body.members.map((member) => ({
       name: validateName(member?.name, 'Member name'),
+      email: validateEmail(member?.email),
       matric: validateMatric(member?.matric_number),
     })).map((member) => ({ ...member, hash: matricHash(member.matric) }));
     if (new Set(members.map((member) => member.hash)).size !== members.length) {
       fail(409, 'A student number appears more than once in this batch.', 'conflict');
     }
+    if (new Set(members.map((member) => member.email)).size !== members.length) {
+      fail(409, 'An email address appears more than once in this batch.', 'conflict');
+    }
     const credentials = [];
     transaction(() => {
       for (const member of members) {
-        const voterId = randomCode('IVSSU');
-        const accessCode = randomCode('ACCESS', 4, 5);
+        if (get('SELECT id FROM voters WHERE election_id = ? AND email = ? COLLATE NOCASE', [electionId, member.email])) {
+          fail(409, 'An account already exists for an email address in this list.', 'email_registered');
+        }
+        const password = randomVoterPassword();
         const result = run(
           `INSERT OR IGNORE INTO voters
-            (election_id, name, matric_hash, matric_ciphertext,
+            (election_id, name, email, matric_hash, matric_ciphertext,
              voter_key_hash, access_hash, registration_status, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, 'approved', ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?)`,
           [
             electionId,
             member.name,
+            member.email,
             member.hash,
             encryptMatric(member.matric),
-            sha256(voterId),
-            sha256(accessCode),
+            sha256(randomCode('IVSSU')),
+            sha256(password),
             req.admin.id,
           ],
         );
         if (!result.changes) fail(409, 'A student number already has election credentials.', 'conflict');
-        credentials.push({ name: member.name, voter_id: voterId, access_code: accessCode });
+        credentials.push({ name: member.name, email: member.email, password });
       }
     });
     audit(req.admin.id, 'voters_issued', `${credentials.length} voter credential(s)`);

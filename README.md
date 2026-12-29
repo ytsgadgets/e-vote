@@ -39,17 +39,34 @@ server startup logs. The code expires after 30 minutes and is consumed when
 used. To recover a forgotten admin password, restart the service and use the
 new one-time recovery code from its startup logs. Restrict access to those logs.
 
+Rebuilding or redeploying the app does not clear the database or recreate the
+admin account. The SQLite database is stored under `DATA_DIR` (by default,
+`./data`). In production, keep that path on the same persistent disk across
+deploys and do not delete the disk. The dashboard's test-data reset is a
+separate manual action that requires the admin password and explicit
+confirmation.
+
 Members can register from the voter portal while registration is open. Each
-applicant receives a voter ID and access code once, but remains pending until
-the committee verifies their details against the union-member list and approves
-them in the dashboard. The committee can also add candidates, edit their
-positions using the official post dropdown, record screening decisions, and
-issue credentials directly. Multiple aspirants may be added for the same post.
+applicant receives their email and a cryptographically generated 45-digit
+numeric password once, but remains pending until the committee verifies their
+details against the union-member list and approves them in the dashboard. The
+committee can also add candidates, edit their positions using the official post
+dropdown, record screening decisions, and issue email/password credentials
+directly. Members with credentials issued before this update can still use the
+secondary existing-credentials sign-in option. Multiple aspirants may be added
+for the same post.
 
 In the dashboard, set the registration close time and optional voting start and
 close times. The server enforces these deadlines on every request; a background
 scheduler is not needed. Voting can also be opened or closed manually. Results
 are published when voting closes, including at a scheduled close time.
+
+To clear test data, use **Danger zone → Clear test election data** in the admin
+dashboard. It requires the current admin password and the exact phrase
+`RESET ELECTION`. This permanently removes registrations, voters, ballots,
+schedules, screening changes, and candidate edits, then restores the original
+seven candidates. Admin accounts and sessions are retained; the reset is
+recorded in the audit log.
 
 ## Included election data
 
@@ -72,8 +89,8 @@ otherwise the election remains in draft for the committee to resolve.
 ## Security and operational limits
 
 - Student/matric numbers are HMAC-hashed for duplicate detection and encrypted
-  for committee review. Voter IDs and one-time access codes are cryptographically
-  random; only hashes are stored.
+  for committee review. Voter passwords are generated with cryptographic
+  randomness; only password hashes are stored.
 - Login attempts are rate-limited. Admin and voter sessions use separate,
   short-lived `HttpOnly`, `SameSite=Strict` cookies.
 - A database uniqueness constraint and one transaction enforce at most one

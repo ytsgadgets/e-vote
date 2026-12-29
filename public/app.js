@@ -10,6 +10,7 @@ const state = {
   credentials: [],
   selected: {},
   authMode: 'register',
+  legacyLogin: false,
   registrationCredentials: null,
   scheduleDraft: null,
   error: '',
@@ -288,7 +289,7 @@ function renderPublic() {
     renderVoterSpace(accessCard);
   }
   const securityNote = node('div', 'security-note');
-  add(securityNote, node('span', 'security-check', '✓'), node('p', '', 'Your ballot is recorded separately from the voter participation register. Never share your access code.'));
+  add(securityNote, node('span', 'security-check', '✓'), node('p', '', 'Your ballot is recorded separately from the voter participation register. Never share your voter password.'));
   accessCard.append(securityNote);
   add(body, candidateCard, accessCard);
 
@@ -310,6 +311,10 @@ function field(labelText, type, options = {}) {
   input.placeholder = options.placeholder || '';
   input.autocomplete = options.autocomplete || 'off';
   input.required = Boolean(options.required);
+  if (options.inputmode) input.inputMode = options.inputmode;
+  if (options.maxlength) input.maxLength = Number(options.maxlength);
+  if (options.minlength) input.minLength = Number(options.minlength);
+  if (options.pattern) input.pattern = options.pattern;
   add(wrapper, label, input);
   return wrapper;
 }
@@ -433,23 +438,23 @@ function renderRegistrationCredentials() {
     node(
       'p',
       'credential-warning',
-      'This is the only time these codes are shown. Keep them private. You can sign in after your registration is approved.',
+      'Your 45-digit password is shown only once. Keep it private. You can sign in after your registration is approved.',
     ),
   );
   const codes = node('div', 'credential-codes');
   add(
     codes,
-    node('span', '', `Voter ID: ${state.registrationCredentials.voter_id}`),
-    node('span', '', `Access code: ${state.registrationCredentials.access_code}`),
+    node('span', '', `Email: ${state.registrationCredentials.email}`),
+    node('span', '', `45-digit password: ${state.registrationCredentials.password}`),
   );
-  const copy = button('Copy codes', 'button button-quiet button-small', async () => {
+  const copy = button('Copy credentials', 'button button-quiet button-small', async () => {
     try {
       await navigator.clipboard.writeText(
-        `${state.registrationCredentials.voter_id}\t${state.registrationCredentials.access_code}`,
+        `${state.registrationCredentials.email}\t${state.registrationCredentials.password}`,
       );
       notice('Credentials copied. Store them securely.');
     } catch {
-      showError('Clipboard access is unavailable. Copy the codes from this card.');
+      showError('Clipboard access is unavailable. Copy the credentials from this card.');
     }
     render();
   });
@@ -463,20 +468,52 @@ function renderVoterLoginForm() {
   const intro = node(
     'p',
     'form-intro',
-    'Enter the voter ID and one-time access code you received when you registered. Pending registrations must be approved before sign-in.',
+    state.legacyLogin
+      ? 'For voter credentials issued before the email and 45-digit password update, enter your existing voter ID and access code.'
+      : 'Sign in with the email address you registered and your private 45-digit voter password. Pending registrations must be approved before sign-in.',
   );
-  const voterId = field('Voter ID', 'text', {
-    name: 'voter_id',
-    autocomplete: 'username',
-    placeholder: 'IVSSU-XXXX-XXXX-XXXX',
-    required: true,
-  });
-  const accessCode = field('One-time access code', 'password', {
-    name: 'access_code',
-    autocomplete: 'one-time-code',
-    placeholder: 'Enter your private access code',
-    required: true,
-  });
+  const fields = state.legacyLogin
+    ? [
+        field('Existing voter ID', 'text', {
+          name: 'voter_id',
+          autocomplete: 'username',
+          placeholder: 'IVSSU-XXXX-XXXX-XXXX',
+          required: true,
+        }),
+        field('Existing access code', 'password', {
+          name: 'access_code',
+          autocomplete: 'one-time-code',
+          placeholder: 'Enter your access code',
+          required: true,
+        }),
+      ]
+    : [
+        field('Email address', 'email', {
+          name: 'email',
+          autocomplete: 'username',
+          placeholder: 'you@example.com',
+          required: true,
+        }),
+        field('45-digit voter password', 'password', {
+          name: 'password',
+          autocomplete: 'one-time-code',
+          inputmode: 'numeric',
+          maxlength: '45',
+          minlength: '45',
+          pattern: '[0-9]{45}',
+          placeholder: 'Enter your 45-digit password',
+          required: true,
+        }),
+      ];
+  const legacyToggle = button(
+    state.legacyLogin ? 'Use email and 45-digit password instead' : 'Use previously issued voter credentials',
+    'button button-quiet button-small',
+    () => {
+      state.legacyLogin = !state.legacyLogin;
+      showError('');
+      render();
+    },
+  );
   const submit = node('button', 'button button-green button-wide', state.busy ? 'Checking credentials…' : 'Continue securely');
   submit.type = 'submit';
   submit.disabled = state.busy;
@@ -490,10 +527,9 @@ function renderVoterLoginForm() {
     try {
       await request('/api/voter/login', {
         method: 'POST',
-        body: {
-          voter_id: values.get('voter_id'),
-          access_code: values.get('access_code'),
-        },
+        body: state.legacyLogin
+          ? { voter_id: values.get('voter_id'), access_code: values.get('access_code') }
+          : { email: values.get('email'), password: values.get('password') },
       });
       const session = await request('/api/voter/session');
       if (!session.voter) throw new Error('The voter session could not be established. Sign in again.');
@@ -506,7 +542,7 @@ function renderVoterLoginForm() {
       render();
     }
   });
-  add(form, intro, voterId, accessCode, submit);
+  add(form, intro, legacyToggle, ...fields, submit);
   return form;
 }
 
@@ -740,6 +776,7 @@ function renderAdmin() {
   candidatesPanel.append(candidateList);
 
   const schedulePanel = renderSchedulePanel(data);
+  const resetPanel = renderElectionResetPanel(data.election.status);
   const memberGrid = node('div', 'admin-member-grid');
   if (data.election.status === 'draft') {
     memberGrid.append(renderIssueForm());
@@ -757,9 +794,77 @@ function renderAdmin() {
     schedulePanel,
     candidatesPanel,
     memberGrid,
+    resetPanel,
   );
   if (data.election.status === 'closed' && data.results) page.append(renderResults(data.results));
   return page;
+}
+
+function renderElectionResetPanel(status) {
+  const panel = node('section', 'panel reset-panel');
+  add(
+    panel,
+    node('p', 'eyebrow', 'Danger zone'),
+    node('h2', 'panel-title', 'Clear test election data'),
+    node(
+      'p',
+      'candidate-note',
+      'This permanently deletes voters, registrations, credentials, ballots, results, schedules, screening decisions, and candidate edits. It restores the original seven candidates. The admin account and current admin session are kept.',
+    ),
+  );
+  if (status === 'open') {
+    panel.append(node('p', 'form-help', 'Reset is disabled while voting is open.'));
+  }
+  const form = node('form', 'stack-form reset-form');
+  const password = field('Confirm committee password', 'password', {
+    name: 'password',
+    autocomplete: 'current-password',
+    required: true,
+  });
+  const confirmation = field('Type RESET ELECTION to confirm', 'text', {
+    name: 'confirmation',
+    autocomplete: 'off',
+    placeholder: 'RESET ELECTION',
+    required: true,
+  });
+  const submit = node('button', 'button button-danger', state.busy ? 'Clearing election data…' : 'Clear election data');
+  submit.type = 'submit';
+  submit.disabled = state.busy || status === 'open';
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const values = new FormData(form);
+    if (values.get('confirmation') !== 'RESET ELECTION') {
+      showError('Type RESET ELECTION exactly to confirm the reset.');
+      render();
+      return;
+    }
+    state.busy = true;
+    showError('');
+    render();
+    try {
+      await request('/api/admin/election/reset', {
+        method: 'POST',
+        body: {
+          password: values.get('password'),
+          confirmation: values.get('confirmation'),
+        },
+      });
+      state.credentials = [];
+      state.memberDraft = '';
+      state.selected = {};
+      notice('Test election data cleared. Admin account and session kept; original candidates restored.');
+      await loadAdminDashboard(false);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      state.busy = false;
+      render();
+    }
+  });
+  for (const input of form.querySelectorAll('input')) input.disabled = state.busy || status === 'open';
+  add(form, password, confirmation, submit);
+  panel.append(form);
+  return panel;
 }
 
 function statCard(label, value, detail, icon) {
@@ -929,14 +1034,14 @@ async function removeCandidate(candidate) {
 function renderIssueForm() {
   const panel = node('section', 'panel');
   add(panel, node('p', 'eyebrow', 'Eligible voter roster'), node('h2', 'panel-title', 'Issue voting credentials'));
-  panel.append(node('p', 'candidate-note', 'Enter one member per line as: Full name | student/matric number. Student numbers are encrypted in storage and visible only in the committee roster.'));
+  panel.append(node('p', 'candidate-note', 'Enter one member per line as: Full name | student/matric number | email. Student numbers are encrypted in storage and visible only in the committee roster.'));
   const form = node('form', 'stack-form');
   const label = node('label', 'field');
-  add(label, node('span', 'field-label', 'Member names and student numbers'));
+  add(label, node('span', 'field-label', 'Member names, student numbers, and email addresses'));
   const textarea = node('textarea', 'text-input textarea');
   textarea.name = 'members';
   textarea.required = true;
-  textarea.placeholder = 'Ada Member | SSU/2024/001\nBola Member | SSU/2024/002';
+  textarea.placeholder = 'Ada Member | SSU/2024/001 | ada@example.com\nBola Member | SSU/2024/002 | bola@example.com';
   textarea.value = state.memberDraft || '';
   textarea.addEventListener('input', () => {
     state.memberDraft = textarea.value;
@@ -945,7 +1050,7 @@ function renderIssueForm() {
   const submit = node('button', 'button button-green button-wide', state.busy ? 'Generating…' : 'Generate one-time credentials');
   submit.type = 'submit';
   submit.disabled = state.busy;
-  add(form, label, node('p', 'form-help', 'Unique student numbers prevent issuing two credentials to the same member. Save and distribute the generated codes privately.'), submit);
+  add(form, label, node('p', 'form-help', 'Each email and student number can be used once. Save and distribute the generated email and 45-digit password privately.'), submit);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const members = String(new FormData(form).get('members') || '')
@@ -953,10 +1058,8 @@ function renderIssueForm() {
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => {
-        const separator = line.lastIndexOf('|');
-        return separator < 0
-          ? { name: line, matric_number: '' }
-          : { name: line.slice(0, separator).trim(), matric_number: line.slice(separator + 1).trim() };
+        const [name = '', matric_number = '', email = ''] = line.split('|').map((part) => part.trim());
+        return { name, matric_number, email };
       });
     state.busy = true;
     showError('');
@@ -983,22 +1086,22 @@ function renderCredentials(credentials) {
   const area = node('section', 'credential-area');
   const head = node('div', 'credential-header');
   const copy = button('Copy all', 'button button-quiet button-small', async () => {
-    const text = credentials.map((item) => `${item.name}\t${item.voter_id}\t${item.access_code}`).join('\n');
+    const text = credentials.map((item) => `${item.name}\t${item.email}\t${item.password}`).join('\n');
     try {
       await navigator.clipboard.writeText(text);
       notice('Credentials copied. Store and distribute them securely.');
     } catch {
-      showError('Clipboard access is unavailable. Copy each code from the list.');
+      showError('Clipboard access is unavailable. Copy each credential from the list.');
     }
     render();
   });
-  add(head, node('strong', '', 'Save these codes now'), copy);
+  add(head, node('strong', '', 'Save these credentials now'), copy);
   area.append(head);
-  area.append(node('p', 'credential-warning', 'They are displayed only once. Refreshing or leaving this page will clear them.'));
+  area.append(node('p', 'credential-warning', 'Passwords are displayed only once. Refreshing or leaving this page will clear them.'));
   for (const credential of credentials) {
     const line = node('div', 'credential-row');
     const codes = node('div', 'credential-codes');
-    add(codes, node('span', '', credential.voter_id), node('span', '', credential.access_code));
+    add(codes, node('span', '', credential.email), node('span', '', credential.password));
     add(line, node('strong', '', credential.name), codes);
     area.append(line);
   }

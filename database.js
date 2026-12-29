@@ -117,15 +117,15 @@ const postgresSchema = `
     title TEXT NOT NULL,
     organization TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'open', 'closed')),
-    starts_at TEXT NOT NULL,
+    starts_at TIMESTAMPTZ NOT NULL,
     screening_url TEXT NOT NULL,
     registration_open INTEGER NOT NULL DEFAULT 1,
-    registration_closes_at TEXT,
-    voting_starts_at TEXT,
-    voting_closes_at TEXT,
-    opened_at TEXT,
-    closed_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+    registration_closes_at TIMESTAMPTZ,
+    voting_starts_at TIMESTAMPTZ,
+    voting_closes_at TIMESTAMPTZ,
+    opened_at TIMESTAMPTZ,
+    closed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS candidates (
     id BIGSERIAL PRIMARY KEY,
@@ -143,15 +143,15 @@ const postgresSchema = `
     email TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE UNIQUE INDEX IF NOT EXISTS ix_single_admin ON admins ((1));
   CREATE TABLE IF NOT EXISTS admin_sessions (
     id BIGSERIAL PRIMARY KEY,
     admin_id BIGINT NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
     token_hash TEXT NOT NULL UNIQUE,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ
   );
   CREATE TABLE IF NOT EXISTS voters (
     id BIGSERIAL PRIMARY KEY,
@@ -166,7 +166,7 @@ const postgresSchema = `
     email TEXT NOT NULL DEFAULT '',
     matric_ciphertext TEXT NOT NULL DEFAULT '',
     created_by BIGINT REFERENCES admins(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (election_id, matric_hash)
   );
   CREATE INDEX IF NOT EXISTS ix_voters_election ON voters(election_id, is_active);
@@ -176,8 +176,8 @@ const postgresSchema = `
     id BIGSERIAL PRIMARY KEY,
     voter_id BIGINT NOT NULL REFERENCES voters(id) ON DELETE CASCADE,
     token_hash TEXT NOT NULL UNIQUE,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ
   );
   CREATE TABLE IF NOT EXISTS participation (
     id BIGSERIAL PRIMARY KEY,
@@ -189,7 +189,7 @@ const postgresSchema = `
     id BIGSERIAL PRIMARY KEY,
     election_id BIGINT NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
     choices_json TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
   CREATE INDEX IF NOT EXISTS ix_ballots_election ON ballots(election_id);
   CREATE TABLE IF NOT EXISTS login_attempts (
@@ -212,7 +212,7 @@ const postgresSchema = `
     admin_id BIGINT REFERENCES admins(id) ON DELETE SET NULL,
     action TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
 `;
 
@@ -221,7 +221,7 @@ function preparePostgresSql(sql) {
   let index = 0;
   let prepared = sql
     .replace(/julianday\(([\w.]+)\)\s*<\s*julianday\(\?\)/i, '$1 < ?')
-    .replace(/datetime\('now'\)/gi, 'CURRENT_TIMESTAMP::TEXT')
+    .replace(/datetime\('now'\)/gi, 'CURRENT_TIMESTAMP')
     .replace(/\?/g, () => `$${++index}`)
     .replace(/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i, 'INSERT INTO');
   if (ignoreConflicts) prepared += ' ON CONFLICT DO NOTHING';
@@ -231,15 +231,18 @@ function preparePostgresSql(sql) {
   return prepared;
 }
 
-export async function createDatabase({ databaseUrl, dataDir }) {
+export async function createDatabase({ databaseUrl, dataDir, postgresPoolFactory }) {
   const transactionStorage = new AsyncLocalStorage();
   let sqlite;
   let pool;
   let sqliteTransactionQueue = Promise.resolve();
-  const databasePath = databaseUrl ? null : path.join(dataDir, 'ivssu-election.sqlite');
+  const usePostgres = Boolean(databaseUrl || postgresPoolFactory);
+  const databasePath = usePostgres ? null : path.join(dataDir, 'ivssu-election.sqlite');
 
-  if (databaseUrl) {
-    pool = new Pool({
+  if (usePostgres) {
+    pool = postgresPoolFactory
+      ? postgresPoolFactory()
+      : new Pool({
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: true },
       max: 8,
@@ -250,9 +253,9 @@ export async function createDatabase({ databaseUrl, dataDir }) {
     await pool.query(postgresSchema);
     for (const [table, column, definition] of [
       ['elections', 'registration_open', 'INTEGER NOT NULL DEFAULT 1'],
-      ['elections', 'registration_closes_at', 'TEXT'],
-      ['elections', 'voting_starts_at', 'TEXT'],
-      ['elections', 'voting_closes_at', 'TEXT'],
+      ['elections', 'registration_closes_at', 'TIMESTAMPTZ'],
+      ['elections', 'voting_starts_at', 'TIMESTAMPTZ'],
+      ['elections', 'voting_closes_at', 'TIMESTAMPTZ'],
       ['voters', 'registration_status', "TEXT NOT NULL DEFAULT 'approved'"],
       ['voters', 'email', "TEXT NOT NULL DEFAULT ''"],
       ['voters', 'matric_ciphertext', "TEXT NOT NULL DEFAULT ''"],

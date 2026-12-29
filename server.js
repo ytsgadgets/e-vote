@@ -325,14 +325,7 @@ function randomCode(prefix, groups = 3, width = 4) {
 }
 
 function randomVoterPassword() {
-  let password = '';
-  while (password.length < 45) {
-    for (const byte of crypto.randomBytes(56)) {
-      if (byte < 250) password += String(byte % 10);
-      if (password.length === 45) return password;
-    }
-  }
-  return password;
+  return String(crypto.randomInt(0, 100_000)).padStart(5, '0');
 }
 
 function parseCookies(header = '') {
@@ -732,7 +725,7 @@ async function handleApi(req, res, url) {
     }
     sendJson(res, 201, {
       status: 'pending',
-      message: 'Your registration is awaiting committee approval. Save your email and 45-digit password; the password is shown only once.',
+      message: 'Your registration is awaiting committee approval. Save your email and 5-digit password; the password is shown only once.',
       credentials: { email, password },
     });
     return;
@@ -768,7 +761,7 @@ async function handleApi(req, res, url) {
         [electionId, email],
       );
       voter = matchingVoters.length === 1 ? matchingVoters[0] : null;
-      const passwordFormatValid = /^\d{45}$/.test(password);
+      const passwordFormatValid = /^\d{5}$/.test(password);
       const actual = Buffer.from(sha256(password));
       const expected = Buffer.from(voter?.access_hash || sha256('invalid-voter-password'));
       const passwordMatches = crypto.timingSafeEqual(actual, expected);
@@ -1412,6 +1405,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(port, host, () => {
   console.log(`IVSSU E-Voting System listening on http://${host}:${port}`);
   console.log(`Database: ${databasePath}`);
+  console.warn(`Persistence warning: ${databasePath} survives restarts only when stored on a persistent disk or volume.`);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

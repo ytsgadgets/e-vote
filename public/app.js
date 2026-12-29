@@ -438,14 +438,14 @@ function renderRegistrationCredentials() {
     node(
       'p',
       'credential-warning',
-      'Your 45-digit password is shown only once. Keep it private. You can sign in after your registration is approved.',
+      'Your 5-digit password is shown only once. Keep it private. You can sign in after your registration is approved.',
     ),
   );
   const codes = node('div', 'credential-codes');
   add(
     codes,
     node('span', '', `Email: ${state.registrationCredentials.email}`),
-    node('span', '', `45-digit password: ${state.registrationCredentials.password}`),
+    node('span', '', `5-digit password: ${state.registrationCredentials.password}`),
   );
   const copy = button('Copy credentials', 'button button-quiet button-small', async () => {
     try {
@@ -469,8 +469,8 @@ function renderVoterLoginForm() {
     'p',
     'form-intro',
     state.legacyLogin
-      ? 'For voter credentials issued before the email and 45-digit password update, enter your existing voter ID and access code.'
-      : 'Sign in with the email address you registered and your private 45-digit voter password. Pending registrations must be approved before sign-in.',
+      ? 'For voter credentials issued before the email and 5-digit password update, enter your existing voter ID and access code.'
+      : 'Sign in with the email address you registered and your private 5-digit voter password. Pending registrations must be approved before sign-in.',
   );
   const fields = state.legacyLogin
     ? [
@@ -494,19 +494,19 @@ function renderVoterLoginForm() {
           placeholder: 'you@example.com',
           required: true,
         }),
-        field('45-digit voter password', 'password', {
+        field('5-digit voter password', 'password', {
           name: 'password',
           autocomplete: 'one-time-code',
           inputmode: 'numeric',
-          maxlength: '45',
-          minlength: '45',
-          pattern: '[0-9]{45}',
-          placeholder: 'Enter your 45-digit password',
+          maxlength: '5',
+          minlength: '5',
+          pattern: '[0-9]{5}',
+          placeholder: 'Enter your 5-digit password',
           required: true,
         }),
       ];
   const legacyToggle = button(
-    state.legacyLogin ? 'Use email and 45-digit password instead' : 'Use previously issued voter credentials',
+    state.legacyLogin ? 'Use email and 5-digit password instead' : 'Use previously issued voter credentials',
     'button button-quiet button-small',
     () => {
       state.legacyLogin = !state.legacyLogin;
@@ -1050,7 +1050,7 @@ function renderIssueForm() {
   const submit = node('button', 'button button-green button-wide', state.busy ? 'Generating…' : 'Generate one-time credentials');
   submit.type = 'submit';
   submit.disabled = state.busy;
-  add(form, label, node('p', 'form-help', 'Each email and student number can be used once. Save and distribute the generated email and 45-digit password privately.'), submit);
+  add(form, label, node('p', 'form-help', 'Each email and student number can be used once. Save and distribute the generated email and 5-digit password privately.'), submit);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const members = String(new FormData(form).get('members') || '')

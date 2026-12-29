@@ -39,15 +39,33 @@ server startup logs. The code expires after 30 minutes and is consumed when
 used. To recover a forgotten admin password, restart the service and use the
 new one-time recovery code from its startup logs. Restrict access to those logs.
 
-Rebuilding or redeploying the app does not clear the database or recreate the
-admin account. The SQLite database is stored under `DATA_DIR` (by default,
-`./data`). In production, keep that path on the same persistent disk across
-deploys and do not delete the disk. The dashboard's test-data reset is a
-separate manual action that requires the admin password and explicit
-confirmation.
+The app does not clear the database during startup. The SQLite database is
+stored under `DATA_DIR` (by default, `./data`), so persistence depends on that
+directory being on persistent storage. **Render free services have an ephemeral
+filesystem and no persistent disk; this SQLite database can be lost on a
+restart or redeploy.** Before using the election for real voting, attach a
+persistent disk on a supported plan or migrate to an external persistent
+database. Keep `DATA_DIR` pointed at the same storage location. The dashboard's
+test-data reset is a separate manual action that requires the admin password
+and explicit confirmation.
+
+### Render persistent-disk setup
+
+Render's free web service plan does not provide persistent disks. Upgrade the
+service to a plan that supports disks, then add a disk in the service's **Disks**
+settings with mount path `/var/data`. Set the service environment variable
+`DATA_DIR` to exactly `/var/data` and deploy. Confirm the startup log reports
+`Database: /var/data/ivssu-election.sqlite` before creating the admin account
+or entering election data. Do not change the mount path or remove the disk after
+that.
+
+If a previous deploy already lost its ephemeral database and no backup exists,
+the former admin account and election data cannot be recovered from the new
+empty database. The first start using the new disk will require admin setup
+once; subsequent deploys will keep that account and data on the disk.
 
 Members can register from the voter portal while registration is open. Each
-applicant receives their email and a cryptographically generated 45-digit
+applicant receives their email and a cryptographically generated 5-digit
 numeric password once, but remains pending until the committee verifies their
 details against the union-member list and approves them in the dashboard. The
 committee can also add candidates, edit their positions using the official post

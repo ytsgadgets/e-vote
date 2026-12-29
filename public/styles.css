@@ -1247,8 +1247,7 @@ a {
   }
 }
 .auth-tabs,
-.roster-actions,
-.admin-candidate-actions {
+.roster-actions {
   display: flex;
   align-items: center;
   gap: 0.6rem;
@@ -1258,17 +1257,50 @@ a {
   margin-bottom: 1rem;
 }
 
-.auth-tabs .button {
+.auth-tabs .auth-tab {
   flex: 1;
+  min-height: 2.5rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  color: var(--ink);
+  background: white;
+  cursor: pointer;
 }
 
-.auth-tabs .button.active {
-  color: var(--green-900);
-  border-color: var(--green-700);
-  background: var(--green-50);
+.auth-tabs .auth-tab.active {
+  color: var(--green);
+  border-color: var(--green-bright);
+  background: var(--green-soft);
 }
 
-.form-grid,
+.verify-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.verify-check input {
+  flex: 0 0 auto;
+  margin-top: 0.15rem;
+  accent-color: var(--green-bright);
+}
+
+.notice-schedule {
+  grid-column: 2;
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.8rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
 .schedule-form,
 .candidate-add-form,
 .admin-candidate-fields {
@@ -1277,14 +1309,8 @@ a {
   gap: 0.8rem;
 }
 
-.form-grid .field,
 .schedule-form .field {
   margin: 0;
-}
-
-.form-grid .field-wide,
-.schedule-form .field-wide {
-  grid-column: 1 / -1;
 }
 
 .field input:disabled {
@@ -1296,11 +1322,15 @@ a {
   align-items: end;
 }
 
-.schedule-form .field label,
-.admin-candidate-fields .field label {
+.schedule-form .schedule-toggle {
+  grid-column: 1 / -1;
+  align-items: center;
+}
+
+.schedule-form .field-label {
   display: block;
   margin-bottom: 0.35rem;
-  color: var(--ink-700);
+  color: var(--muted);
   font-size: 0.8rem;
   font-weight: 650;
 }
@@ -1315,7 +1345,7 @@ a {
   padding: 0.68rem 0.75rem;
   border: 1px solid var(--line);
   border-radius: 0.65rem;
-  color: var(--ink-900);
+  color: var(--ink);
   background: white;
   font: inherit;
 }
@@ -1325,7 +1355,7 @@ a {
   align-items: center;
   gap: 0.5rem;
   min-height: 2.7rem;
-  color: var(--ink-700);
+  color: var(--muted);
   font-size: 0.88rem;
 }
 
@@ -1340,7 +1370,7 @@ a {
   padding: 1rem;
   border: 1px solid var(--line);
   border-radius: 0.85rem;
-  background: var(--surface-subtle);
+  background: #fbfcfa;
 }
 
 .candidate-add-form .field {
@@ -1358,6 +1388,14 @@ a {
   align-items: center;
 }
 
+.candidate-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 .admin-candidate-fields {
   grid-template-columns: 1fr 1fr;
 }
@@ -1367,19 +1405,7 @@ a {
   flex-wrap: wrap;
 }
 
-.credential-card {
-  padding: 1rem;
-  border: 1px solid var(--green-200);
-  border-radius: 0.8rem;
-  background: var(--green-50);
-}
-
-.credential-card p {
-  margin: 0.4rem 0;
-}
-
 @media (max-width: 680px) {
-  .form-grid,
   .schedule-form,
   .candidate-add-form,
   .admin-candidate-fields,
@@ -1387,8 +1413,7 @@ a {
     grid-template-columns: 1fr;
   }
 
-  .form-grid .field-wide,
-  .schedule-form .field-wide {
+  .schedule-form .schedule-toggle {
     grid-column: auto;
   }
 

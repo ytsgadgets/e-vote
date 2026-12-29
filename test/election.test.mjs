@@ -11,6 +11,7 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ivssu-election-test-'));
 const admin = { value: '' };
 const firstVoter = { value: '' };
 const secondVoter = { value: '' };
+const registeredVoter = { value: '' };
 let serverProcess;
 
 function freePort() {
@@ -124,6 +125,103 @@ try {
   });
   assert.equal(prematureOpen.status, 409);
 
+  const registration = await call(base, '/api/voter/register', {
+    method: 'POST',
+    body: {
+      name: 'Chika Member',
+      email: 'chika@example.test',
+      matric_number: 'SSU/2024/003',
+    },
+  });
+  assert.equal(registration.status, 201);
+  assert.equal(registration.data.status, 'pending');
+  assert.ok(registration.data.credentials.voter_id);
+  assert.ok(registration.data.credentials.access_code);
+  const duplicateRegistration = await call(base, '/api/voter/register', {
+    method: 'POST',
+    body: {
+      name: 'Duplicate Chika',
+      email: 'duplicate@example.test',
+      matric_number: 'ssu/2024/003',
+    },
+  });
+  assert.equal(duplicateRegistration.status, 409);
+  const pendingLogin = await call(base, '/api/voter/login', {
+    method: 'POST',
+    body: registration.data.credentials,
+    jar: registeredVoter,
+  });
+  assert.equal(pendingLogin.status, 403);
+
+  const now = Date.now();
+  const schedule = {
+    registration_open: true,
+    registration_closes_at: new Date(now + 120_000).toISOString(),
+    voting_starts_at: new Date(now + 180_000).toISOString(),
+    voting_closes_at: new Date(now + 300_000).toISOString(),
+  };
+  const invalidSchedule = await call(base, '/api/admin/election/schedule', {
+    method: 'PATCH',
+    body: { ...schedule, voting_closes_at: new Date(now + 150_000).toISOString() },
+    jar: admin,
+  });
+  assert.equal(invalidSchedule.status, 400);
+  const savedSchedule = await call(base, '/api/admin/election/schedule', {
+    method: 'PATCH',
+    body: schedule,
+    jar: admin,
+  });
+  assert.equal(savedSchedule.status, 200);
+  assert.equal(savedSchedule.data.voting_starts_at, schedule.voting_starts_at);
+  const closedRegistration = await call(base, '/api/admin/election/schedule', {
+    method: 'PATCH',
+    body: { ...schedule, registration_open: false },
+    jar: admin,
+  });
+  assert.equal(closedRegistration.status, 200);
+  assert.equal(
+    (await call(base, '/api/voter/register', {
+      method: 'POST',
+      body: {
+        name: 'Late Applicant',
+        email: 'late@example.test',
+        matric_number: 'SSU/2024/004',
+      },
+    })).status,
+    409,
+  );
+  assert.equal((await call(base, '/api/admin/election/schedule', {
+    method: 'PATCH',
+    body: schedule,
+    jar: admin,
+  })).status, 200);
+  const rejectedRegistration = await call(base, '/api/voter/register', {
+    method: 'POST',
+    body: {
+      name: 'Dayo Applicant',
+      email: 'dayo@example.test',
+      matric_number: 'SSU/2024/004',
+    },
+  });
+  assert.equal(rejectedRegistration.status, 201);
+
+  const addedCandidate = await call(base, '/api/admin/candidates', {
+    method: 'POST',
+    body: { name: 'Temporary Candidate', office: 'Welfare Officer' },
+    jar: admin,
+  });
+  assert.equal(addedCandidate.status, 201);
+  const addedCandidateId = addedCandidate.data.candidate.id;
+  assert.equal((await call(base, `/api/admin/candidates/${addedCandidateId}`, {
+    method: 'PATCH',
+    body: { name: 'Updated Temporary Candidate', office: 'Welfare Officer' },
+    jar: admin,
+  })).status, 200);
+  assert.equal((await call(base, `/api/admin/candidates/${addedCandidateId}`, {
+    method: 'DELETE',
+    jar: admin,
+  })).status, 200);
+
   const issue = await call(base, '/api/admin/voters', {
     method: 'POST',
     body: {
@@ -145,9 +243,39 @@ try {
     jar: admin,
   });
   assert.equal(duplicateMatric.status, 409);
+  const applicants = await call(base, '/api/admin/election', { jar: admin });
+  assert.equal(applicants.data.stats.pending, 2);
+  const applicant = applicants.data.voters.find((voter) => voter.name === 'Chika Member');
+  assert.equal(applicant.registration_status, 'pending');
+  assert.equal(applicant.email, 'chika@example.test');
+  assert.equal(applicant.matric_number, 'SSU/2024/003');
+  const rejectedApplicant = applicants.data.voters.find((voter) => voter.name === 'Dayo Applicant');
+  assert.equal((await call(base, `/api/admin/voters/${rejectedApplicant.id}/approval`, {
+    method: 'PATCH',
+    body: { status: 'rejected' },
+    jar: admin,
+  })).status, 200);
+  assert.equal((await call(base, '/api/voter/login', {
+    method: 'POST',
+    body: rejectedRegistration.data.credentials,
+  })).status, 401);
+  const approvedApplicant = await call(base, `/api/admin/voters/${applicant.id}/approval`, {
+    method: 'PATCH',
+    body: { status: 'approved' },
+    jar: admin,
+  });
+  assert.equal(approvedApplicant.status, 200);
+  const approvedLogin = await call(base, '/api/voter/login', {
+    method: 'POST',
+    body: registration.data.credentials,
+    jar: registeredVoter,
+  });
+  assert.equal(approvedLogin.status, 200);
+  await call(base, '/api/voter/logout', { method: 'POST', body: {}, jar: registeredVoter });
+
   const roster = await call(base, '/api/admin/election', { jar: admin });
-  assert.equal(roster.data.voters.length, 2);
-  assert.equal(Object.hasOwn(roster.data.voters[0], 'matric_number'), false);
+  assert.equal(roster.data.voters.length, 4);
+  assert.ok(roster.data.voters.every((voter) => voter.matric_number));
   assert.equal(Object.hasOwn(roster.data.voters[0], 'voter_id'), false);
   assert.equal(Object.hasOwn(roster.data.voters[0], 'has_voted'), false);
 
@@ -165,12 +293,51 @@ try {
     });
     assert.equal(screened.status, 200);
   }
-  const opened = await call(base, '/api/admin/election/status', {
+  const scheduledStart = Date.now() + 5000;
+  const liveSchedule = await call(base, '/api/admin/election/schedule', {
     method: 'PATCH',
-    body: { status: 'open' },
+    body: {
+      registration_open: true,
+      registration_closes_at: new Date(scheduledStart - 1500).toISOString(),
+      voting_starts_at: new Date(scheduledStart).toISOString(),
+      voting_closes_at: new Date(scheduledStart + 60_000).toISOString(),
+    },
     jar: admin,
   });
-  assert.equal(opened.status, 200);
+  assert.equal(liveSchedule.status, 200);
+  const scheduledCandidateId = roster.data.candidates[0].id;
+  assert.equal((await call(base, `/api/admin/candidates/${scheduledCandidateId}/screening`, {
+    method: 'PATCH',
+    body: { status: 'pending' },
+    jar: admin,
+  })).status, 200);
+  const beforeScheduledStart = await call(base, '/api/election');
+  assert.equal(beforeScheduledStart.data.election.status, 'draft');
+  assert.equal(beforeScheduledStart.data.election.registration_open, true);
+  await new Promise((resolve) => setTimeout(resolve, 3700));
+  const afterRegistrationClose = await call(base, '/api/election');
+  assert.equal(afterRegistrationClose.data.election.status, 'draft');
+  assert.equal(afterRegistrationClose.data.election.registration_open, false);
+  assert.equal((await call(base, '/api/voter/register', {
+    method: 'POST',
+    body: {
+      name: 'Too Late',
+      email: 'late@example.test',
+      matric_number: 'SSU/2024/005',
+    },
+  })).status, 409);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const heldForScreening = await call(base, '/api/election');
+  assert.equal(heldForScreening.data.election.status, 'draft');
+  assert.equal(heldForScreening.data.election.registration_open, false);
+  assert.equal((await call(base, `/api/admin/candidates/${scheduledCandidateId}/screening`, {
+    method: 'PATCH',
+    body: { status: 'cleared' },
+    jar: admin,
+  })).status, 200);
+  const scheduledOpen = await call(base, '/api/election');
+  assert.equal(scheduledOpen.data.election.status, 'open');
+  assert.equal(scheduledOpen.data.election.registration_open, false);
 
   const voterLogin = await call(base, '/api/voter/login', {
     method: 'POST',
@@ -248,7 +415,8 @@ try {
   );
 
   console.log('PASS — public election is seeded and held in draft');
-  console.log('PASS — admin access, screening gate, roster uniqueness and secure sessions');
+  console.log('PASS — self-registration approval, schedules, candidate management and secure sessions');
+  console.log('PASS — scheduled registration closure and automatic voting start');
   console.log('PASS — duplicate/invalid ballot refusal and single-ballot database rule');
   console.log('PASS — abstentions, turnout and results publication after close');
 } catch (error) {

@@ -406,9 +406,27 @@ function election() {
 
 function electionStatus(row, now = Date.now()) {
   if (row.status === 'closed') return 'closed';
-  if (row.voting_closes_at && now >= Date.parse(row.voting_closes_at)) return 'closed';
-  if (row.status === 'open') return 'open';
-  if (row.voting_starts_at && now >= Date.parse(row.voting_starts_at)) return 'open';
+  if (row.status === 'open') {
+    if (row.voting_closes_at && now >= Date.parse(row.voting_closes_at)) {
+      run("UPDATE elections SET status = 'closed', closed_at = datetime('now') WHERE id = ?", [row.id]);
+      row.status = 'closed';
+      return 'closed';
+    }
+    return 'open';
+  }
+  if (
+    row.voting_starts_at &&
+    now >= Date.parse(row.voting_starts_at) &&
+    (!row.voting_closes_at || now < Date.parse(row.voting_closes_at)) &&
+    !electionReadinessError()
+  ) {
+    run(
+      `UPDATE elections SET status = 'open', opened_at = ? WHERE id = ?`,
+      [row.voting_starts_at, row.id],
+    );
+    row.status = 'open';
+    return 'open';
+  }
   return 'draft';
 }
 
@@ -416,8 +434,30 @@ function registrationIsOpen(row, now = Date.now()) {
   return (
     Boolean(row.registration_open) &&
     electionStatus(row, now) === 'draft' &&
+    (!row.voting_starts_at || now < Date.parse(row.voting_starts_at)) &&
     (!row.registration_closes_at || now < Date.parse(row.registration_closes_at))
   );
+}
+
+function electionReadinessError() {
+  const pending = get(
+    "SELECT COUNT(*) AS count FROM candidates WHERE election_id = ? AND screening_status = 'pending'",
+    [electionId],
+  ).count;
+  if (pending) return 'Complete screening for every aspirant before opening the election.';
+  const missingOffice = get(
+    `SELECT office FROM candidates WHERE election_id = ? GROUP BY office
+      HAVING SUM(CASE WHEN screening_status = 'cleared' THEN 1 ELSE 0 END) = 0 LIMIT 1`,
+    [electionId],
+  );
+  if (missingOffice) return `At least one candidate for ${missingOffice.office} must be cleared.`;
+  const eligible = get(
+    `SELECT COUNT(*) AS count FROM voters
+      WHERE election_id = ? AND is_active = 1 AND registration_status = 'approved'`,
+    [electionId],
+  ).count;
+  if (!eligible) return 'Issue voter credentials before opening the election.';
+  return '';
 }
 
 function publicElection(row, includeResults = true) {
@@ -1086,23 +1126,8 @@ async function handleApi(req, res, url) {
     const current = election();
     if (body.status === 'open') {
       if (electionStatus(current) !== 'draft') fail(409, 'Only a draft election can be opened.', 'conflict');
-      const pending = get(
-        "SELECT COUNT(*) AS count FROM candidates WHERE election_id = ? AND screening_status = 'pending'",
-        [electionId],
-      ).count;
-      if (pending) fail(409, 'Complete screening for every aspirant before opening the election.', 'conflict');
-      const missingOffice = get(
-        `SELECT office FROM candidates WHERE election_id = ? GROUP BY office
-          HAVING SUM(CASE WHEN screening_status = 'cleared' THEN 1 ELSE 0 END) = 0 LIMIT 1`,
-        [electionId],
-      );
-      if (missingOffice) fail(409, `At least one candidate for ${missingOffice.office} must be cleared.`, 'conflict');
-      const eligible = get(
-        `SELECT COUNT(*) AS count FROM voters
-          WHERE election_id = ? AND is_active = 1 AND registration_status = 'approved'`,
-        [electionId],
-      ).count;
-      if (!eligible) fail(409, 'Issue voter credentials before opening the election.', 'conflict');
+      const readinessError = electionReadinessError();
+      if (readinessError) fail(409, readinessError, 'conflict');
       const closesAt = current.voting_closes_at;
       if (closesAt && Date.parse(closesAt) <= Date.now()) {
         fail(409, 'The scheduled voting close time has passed.', 'conflict');

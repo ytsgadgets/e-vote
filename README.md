@@ -23,8 +23,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 Keep the roster secret private and stable for the election. The server stores
 student numbers as keyed hashes to prevent registering the same student twice.
-Losing or changing the secret prevents duplicate detection against the existing
-roster.
+They are also encrypted with this secret so the committee can verify applicants.
+Losing or changing it prevents duplicate detection against the existing roster
+and decryption of stored student numbers.
 
 Start the app:
 
@@ -34,8 +35,18 @@ npm.cmd start
 
 Open <http://localhost:4170>. The public voter portal is `/`; the committee
 dashboard is `/admin`. The first admin account is created from the `.env`
-values only when the database has no admin account. Voting starts in **Draft**;
-the committee must record screening decisions and explicitly open the election.
+values only when the database has no admin account.
+
+Members can register from the voter portal while registration is open. Each
+applicant receives a voter ID and access code once, but remains pending until
+the committee verifies their details against the union-member list and approves
+them in the dashboard. The committee can also add candidates, edit their
+positions, record screening decisions, and issue credentials directly.
+
+In the dashboard, set the registration close time and optional voting start and
+close times. The server enforces these deadlines on every request; a background
+scheduler is not needed. Voting can also be opened or closed manually. Results
+are published when voting closes, including at a scheduled close time.
 
 ## Included election data
 
@@ -51,13 +62,15 @@ screening**:
 - Oyewoade Isaac Tolulope — Public Relations Officer
 
 Screening is scheduled for 7:00 PM WAT on Tuesday, 29 December 2026. The election
-is not automatically opened, and the committee must confirm eligibility after
-screening.
+can be scheduled from the dashboard. A scheduled start only activates after all
+candidate screening is complete and at least one approved voter is eligible;
+otherwise the election remains in draft for the committee to resolve.
 
 ## Security and operational limits
 
-- Student/matric numbers are HMAC-hashed and unique per election. Voter IDs and
-  one-time access codes are cryptographically random; only hashes are stored.
+- Student/matric numbers are HMAC-hashed for duplicate detection and encrypted
+  for committee review. Voter IDs and one-time access codes are cryptographically
+  random; only hashes are stored.
 - Login attempts are rate-limited. Admin and voter sessions use separate,
   short-lived `HttpOnly`, `SameSite=Strict` cookies.
 - A database uniqueness constraint and one transaction enforce at most one

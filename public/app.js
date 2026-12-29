@@ -74,7 +74,7 @@ function notice(message) {
 }
 
 function statusPill(status) {
-  const labels = { draft: 'Awaiting screening', open: 'Voting open', closed: 'Election closed' };
+  const labels = { draft: 'Voting not started', open: 'Voting open', closed: 'Election closed' };
   return node(`span`, `status-pill status-${status}`, labels[status] || status);
 }
 
@@ -905,7 +905,7 @@ async function removeCandidate(candidate) {
 function renderIssueForm() {
   const panel = node('section', 'panel');
   add(panel, node('p', 'eyebrow', 'Eligible voter roster'), node('h2', 'panel-title', 'Issue voting credentials'));
-  panel.append(node('p', 'candidate-note', 'Enter one member per line as: Full name | student/matric number. The matric number is never shown in the voter list.'));
+  panel.append(node('p', 'candidate-note', 'Enter one member per line as: Full name | student/matric number. Student numbers are encrypted in storage and visible only in the committee roster.'));
   const form = node('form', 'stack-form');
   const label = node('label', 'field');
   add(label, node('span', 'field-label', 'Member names and student numbers'));
@@ -1184,10 +1184,48 @@ async function loadAdminDashboard(renderAfter = true) {
   if (renderAfter) render();
 }
 
+function formIsFocused() {
+  const active = document.activeElement;
+  return Boolean(
+    active &&
+    app.contains(active) &&
+    (active.closest('form') || active.matches('input, textarea, select')),
+  );
+}
+
+async function refreshPublicState() {
+  const previousElection = JSON.stringify(state.election);
+  const previousVoter = JSON.stringify(state.voter);
+  try {
+    const result = await request('/api/election');
+    state.election = result.election;
+    const session = await request('/api/voter/session');
+    state.voter = session.voter ? session : null;
+    if (previousElection !== JSON.stringify(state.election) || previousVoter !== JSON.stringify(state.voter)) {
+      render();
+    }
+  } catch (error) {
+    showError(error.message);
+    render();
+  }
+}
+
+async function refreshAdminState() {
+  const previous = JSON.stringify({ dashboard: state.dashboard, admin: state.admin, error: state.error });
+  await loadAdminDashboard(false);
+  if (previous !== JSON.stringify({ dashboard: state.dashboard, admin: state.admin, error: state.error })) render();
+}
+
 function render() {
   const page = state.page === 'admin' ? renderAdmin() : renderPublic();
   app.replaceChildren(renderFrame(page));
 }
+
+setInterval(() => {
+  if (state.busy || document.visibilityState === 'hidden' || formIsFocused()) return;
+  if (state.page === 'admin') refreshAdminState();
+  else refreshPublicState();
+}, 30_000);
 
 if (state.page === 'admin') loadAdminDashboard();
 else loadPublic();

@@ -14,8 +14,7 @@ Set-Location "C:\Users\Vyrinth C.E.O\Desktop\Vyrinth-Workspace\IVSSU-EVoting-Sys
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and set `ADMIN_PASSWORD` to a strong password and
-`ELECTION_ROSTER_SECRET` to a generated random value:
+Edit `.env` and set `ELECTION_ROSTER_SECRET` to a generated random value:
 
 ```powershell
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
@@ -34,8 +33,11 @@ npm.cmd start
 ```
 
 Open <http://localhost:4170>. The public voter portal is `/`; the committee
-dashboard is `/admin`. The first admin account is created from the `.env`
-values only when the database has no admin account.
+dashboard is `/admin`. On first setup, `/admin` asks for the committee name,
+email, and a strong password. Enter the one-time setup code printed in the
+server startup logs. The code expires after 30 minutes and is consumed when
+used. To recover a forgotten admin password, restart the service and use the
+new one-time recovery code from its startup logs. Restrict access to those logs.
 
 Members can register from the voter portal while registration is open. Each
 applicant receives a voter ID and access code once, but remains pending until

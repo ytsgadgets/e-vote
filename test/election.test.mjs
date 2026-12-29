@@ -12,6 +12,7 @@ const admin = { value: '' };
 const firstVoter = { value: '' };
 const secondVoter = { value: '' };
 const registeredVoter = { value: '' };
+const recoveredAdmin = { value: '' };
 let serverProcess;
 
 function freePort() {
@@ -78,9 +79,6 @@ try {
       PUBLIC_URL: base,
       COOKIE_SECURE: 'false',
       DATA_DIR: path.join(temp, 'data'),
-      ADMIN_EMAIL: 'committee@example.test',
-      ADMIN_NAME: 'IVSSU Test Committee',
-      ADMIN_PASSWORD: 'TestAdmin2026!Secure',
       ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -107,6 +105,41 @@ try {
   assert.equal(publicStart.data.election.results, null);
   assert.equal((await call(base, '/api/voter/session')).data.voter, null);
 
+  const setupStatus = await call(base, '/api/admin/setup-status');
+  assert.equal(setupStatus.data.setup_required, true);
+  assert.equal(setupStatus.data.recovery_available, true);
+  const setupCodeMatch = log.match(/\[setup\] One-time admin setup\/recovery code \(valid for 30 minutes\): ([A-Za-z0-9_-]+)/);
+  assert.ok(setupCodeMatch, 'startup logs should contain a one-time admin setup code');
+  assert.equal((await call(base, '/api/admin/login', {
+    method: 'POST',
+    body: { email: 'committee@example.test', password: 'TestAdmin2026!Secure' },
+  })).status, 503);
+  const rejectedSetup = await call(base, '/api/admin/setup', {
+    method: 'POST',
+    body: {
+      setup_code: 'incorrect-code',
+      name: 'IVSSU Test Committee',
+      email: 'committee@example.test',
+      password: 'TestAdmin2026!Secure',
+      confirm_password: 'TestAdmin2026!Secure',
+    },
+  });
+  assert.equal(rejectedSetup.status, 401);
+  const createdAdmin = await call(base, '/api/admin/setup', {
+    method: 'POST',
+    body: {
+      setup_code: setupCodeMatch[1],
+      name: 'IVSSU Test Committee',
+      email: 'committee@example.test',
+      password: 'TestAdmin2026!Secure',
+      confirm_password: 'TestAdmin2026!Secure',
+    },
+    jar: admin,
+  });
+  assert.equal(createdAdmin.status, 201);
+  assert.match(createdAdmin.cookieHeader, /HttpOnly/i);
+  assert.equal((await call(base, '/api/admin/setup-status')).data.setup_required, false);
+  await call(base, '/api/admin/logout', { method: 'POST', body: {}, jar: admin });
   assert.equal((await call(base, '/api/admin/session')).data.admin, null);
   assert.equal((await call(base, '/api/admin/election')).status, 401);
   const login = await call(base, '/api/admin/login', {
@@ -415,10 +448,67 @@ try {
   );
 
   console.log('PASS — public election is seeded and held in draft');
+  console.log('PASS — first admin setup requires a one-time code and creates a secure session');
   console.log('PASS — self-registration approval, schedules, candidate management and secure sessions');
   console.log('PASS — scheduled registration closure and automatic voting start');
   console.log('PASS — duplicate/invalid ballot refusal and single-ballot database rule');
   console.log('PASS — abstentions, turnout and results publication after close');
+
+  const previousProcess = serverProcess;
+  previousProcess.kill();
+  await new Promise((resolve) => previousProcess.once('exit', resolve));
+
+  const recoveryPort = await freePort();
+  const recoveryBase = `http://127.0.0.1:${recoveryPort}`;
+  let recoveryLog = '';
+  serverProcess = spawn(process.execPath, ['server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: String(recoveryPort),
+      PUBLIC_URL: recoveryBase,
+      COOKIE_SECURE: 'false',
+      DATA_DIR: path.join(temp, 'data'),
+      ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  serverProcess.stdout.on('data', (chunk) => {
+    recoveryLog += chunk.toString();
+  });
+  serverProcess.stderr.on('data', (chunk) => {
+    recoveryLog += chunk.toString();
+  });
+  await waitForServer(recoveryBase, () => recoveryLog);
+  const recoveryCodeMatch = recoveryLog.match(
+    /\[setup\] One-time admin setup\/recovery code \(valid for 30 minutes\): ([A-Za-z0-9_-]+)/,
+  );
+  assert.ok(recoveryCodeMatch, 'restarted server should issue a new recovery code');
+  assert.equal((await call(recoveryBase, '/api/admin/setup-status')).data.setup_required, false);
+  const recovered = await call(recoveryBase, '/api/admin/recover', {
+    method: 'POST',
+    body: {
+      setup_code: recoveryCodeMatch[1],
+      name: 'Recovered IVSSU Committee',
+      email: 'recovered@example.test',
+      password: 'RecoveredAdmin2026!Secure',
+      confirm_password: 'RecoveredAdmin2026!Secure',
+    },
+    jar: recoveredAdmin,
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal((await call(recoveryBase, '/api/admin/session', { jar: recoveredAdmin })).data.admin.email, 'recovered@example.test');
+  assert.equal((await call(recoveryBase, '/api/admin/setup-status')).data.recovery_available, false);
+  assert.equal((await call(recoveryBase, '/api/admin/login', {
+    method: 'POST',
+    body: { email: 'committee@example.test', password: 'TestAdmin2026!Secure' },
+  })).status, 401);
+  assert.equal((await call(recoveryBase, '/api/admin/login', {
+    method: 'POST',
+    body: { email: 'recovered@example.test', password: 'RecoveredAdmin2026!Secure' },
+  })).status, 200);
+  console.log('PASS — one-time recovery resets the existing admin and revokes prior credentials');
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

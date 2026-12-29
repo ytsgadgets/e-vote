@@ -160,7 +160,15 @@ const addCandidate = db.prepare(
 );
 initialCandidates.forEach(([office, name], index) => addCandidate.run(electionId, office, name, index + 1));
 
-bootstrapAdmin();
+const adminRecoveryWindowMs = 30 * 60 * 1000;
+const adminRecoveryCode = crypto.randomBytes(32).toString('base64url');
+const adminRecoveryCodeHash = crypto.createHash('sha256').update(adminRecoveryCode).digest('hex');
+const adminRecoveryExpiresAt = Date.now() + adminRecoveryWindowMs;
+let adminRecoveryAttempts = 0;
+let adminRecoveryUsed = false;
+console.warn(
+  `[setup] One-time admin setup/recovery code (valid for 30 minutes): ${adminRecoveryCode}`,
+);
 
 class ApiError extends Error {
   constructor(status, message, code = 'error') {
@@ -168,25 +176,6 @@ class ApiError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-function bootstrapAdmin() {
-  if (get('SELECT id FROM admins LIMIT 1')) return;
-  const password = process.env.ADMIN_PASSWORD || '';
-  if (!password) {
-    console.warn('[setup] No admin exists. Set ADMIN_EMAIL and ADMIN_PASSWORD, then restart.');
-    return;
-  }
-  const problems = passwordProblems(password);
-  if (problems.length) throw new Error(`ADMIN_PASSWORD must include ${problems.join(', ')}.`);
-  const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Set a valid ADMIN_EMAIL before first start.');
-  db.prepare('INSERT INTO admins (email, name, password_hash) VALUES (?, ?, ?)').run(
-    email,
-    String(process.env.ADMIN_NAME || 'IVSSU Electoral Committee').trim().slice(0, 120),
-    hashPassword(password),
-  );
-  console.log(`[setup] Created the initial admin account for ${email}.`);
 }
 
 function passwordProblems(password) {
@@ -215,6 +204,35 @@ function verifyPassword(password, stored) {
   });
   const wanted = Buffer.from(expected, 'hex');
   return actual.length === wanted.length && crypto.timingSafeEqual(actual, wanted);
+}
+
+function validateAdminCredentials(body) {
+  const name = validateName(body.name, 'Administrator name');
+  const email = String(body.email || '').trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    fail(400, 'Enter a valid committee email address.', 'bad_request');
+  }
+  const password = String(body.password || '');
+  if (password.length > 256) fail(400, 'Password is too long.', 'bad_request');
+  const problems = passwordProblems(password);
+  if (problems.length) fail(400, `Password must include ${problems.join(', ')}.`, 'bad_request');
+  if (password !== String(body.confirm_password || '')) {
+    fail(400, 'The password confirmation does not match.', 'bad_request');
+  }
+  return { name, email, password };
+}
+
+function consumeAdminRecoveryCode(value) {
+  if (adminRecoveryUsed || Date.now() >= adminRecoveryExpiresAt || adminRecoveryAttempts >= 5) {
+    fail(410, 'This setup code has expired or has already been used. Redeploy to generate a new one.', 'setup_code_expired');
+  }
+  const actual = Buffer.from(sha256(String(value || '')), 'hex');
+  const expected = Buffer.from(adminRecoveryCodeHash, 'hex');
+  if (!crypto.timingSafeEqual(actual, expected)) {
+    adminRecoveryAttempts += 1;
+    fail(401, 'The setup/recovery code is incorrect.', 'invalid_setup_code');
+  }
+  adminRecoveryUsed = true;
 }
 
 function get(sql, params = []) {
@@ -325,6 +343,17 @@ function cookie(name, value, { maxAge, clear = false } = {}) {
   if (clear) parts.push('Max-Age=0');
   else if (maxAge != null) parts.push(`Max-Age=${maxAge}`);
   return parts.join('; ');
+}
+
+function createAdminSession(res, admin) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expires = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+  run('INSERT INTO admin_sessions (admin_id, token_hash, expires_at) VALUES (?, ?, ?)', [
+    admin.id,
+    sha256(token),
+    expires,
+  ]);
+  res.setHeader('Set-Cookie', cookie('ivssu_admin', token, { maxAge: 4 * 60 * 60 }));
 }
 
 function identifySession(req, type) {
@@ -618,6 +647,15 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (method === 'GET' && pathname === '/api/admin/setup-status') {
+    sendJson(res, 200, {
+      setup_required: !get('SELECT id FROM admins LIMIT 1'),
+      recovery_available:
+        !adminRecoveryUsed && Date.now() < adminRecoveryExpiresAt && adminRecoveryAttempts < 5,
+    });
+    return;
+  }
+
   if (method === 'GET' && pathname === '/api/election') {
     sendJson(res, 200, { election: publicElection(election()) });
     return;
@@ -807,19 +845,67 @@ async function handleApi(req, res, url) {
     recordLogin(identifier, ip, valid);
     if (!valid) {
       if (!get('SELECT id FROM admins LIMIT 1')) {
-        fail(503, 'No admin is configured. Set ADMIN_EMAIL and ADMIN_PASSWORD, then restart.', 'admin_setup');
+        fail(503, 'No admin account exists yet. Complete the committee account setup.', 'admin_setup');
       }
       fail(401, 'Those credentials are not right.', 'unauthorized');
     }
-    const token = crypto.randomBytes(32).toString('base64url');
-    const expires = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
-    run('INSERT INTO admin_sessions (admin_id, token_hash, expires_at) VALUES (?, ?, ?)', [
-      admin.id,
-      sha256(token),
-      expires,
-    ]);
-    res.setHeader('Set-Cookie', cookie('ivssu_admin', token, { maxAge: 4 * 60 * 60 }));
+    createAdminSession(res, admin);
     sendJson(res, 200, { admin: { name: admin.name, email: admin.email } });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/setup') {
+    const body = await readJson(req);
+    if (get('SELECT id FROM admins LIMIT 1')) {
+      fail(409, 'An admin account already exists. Use the recovery form instead.', 'already_setup');
+    }
+    const account = validateAdminCredentials(body);
+    consumeAdminRecoveryCode(body.setup_code);
+    const passwordHash = hashPassword(account.password);
+    const admin = transaction(() => {
+      if (get('SELECT id FROM admins LIMIT 1')) {
+        fail(409, 'An admin account already exists. Use the recovery form instead.', 'already_setup');
+      }
+      const result = run(
+        'INSERT INTO admins (email, name, password_hash) VALUES (?, ?, ?)',
+        [account.email, account.name, passwordHash],
+      );
+      return get('SELECT id, email, name FROM admins WHERE id = ?', [Number(result.lastInsertRowid)]);
+    });
+    audit(admin.id, 'admin_setup', 'initial committee account created');
+    createAdminSession(res, admin);
+    sendJson(res, 201, { admin: { email: admin.email, name: admin.name } });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/recover') {
+    const body = await readJson(req);
+    const account = validateAdminCredentials(body);
+    consumeAdminRecoveryCode(body.setup_code);
+    const passwordHash = hashPassword(account.password);
+    const admin = transaction(() => {
+      const existing = get('SELECT id FROM admins ORDER BY id LIMIT 1');
+      if (!existing) fail(409, 'No admin account exists. Use the initial setup form instead.', 'not_setup');
+      const conflictingEmail = get('SELECT id FROM admins WHERE email = ? COLLATE NOCASE AND id <> ?', [
+        account.email,
+        existing.id,
+      ]);
+      if (conflictingEmail) fail(409, 'That email address belongs to another admin account.', 'email_in_use');
+      run('UPDATE admins SET email = ?, name = ?, password_hash = ? WHERE id = ?', [
+        account.email,
+        account.name,
+        passwordHash,
+        existing.id,
+      ]);
+      run(
+        "UPDATE admin_sessions SET revoked_at = datetime('now') WHERE admin_id = ? AND revoked_at IS NULL",
+        [existing.id],
+      );
+      return get('SELECT id, email, name FROM admins WHERE id = ?', [existing.id]);
+    });
+    audit(admin.id, 'admin_recovery', 'committee account credentials reset');
+    createAdminSession(res, admin);
+    sendJson(res, 200, { admin: { email: admin.email, name: admin.name } });
     return;
   }
 

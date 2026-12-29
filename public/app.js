@@ -4,6 +4,8 @@ const state = {
   election: null,
   voter: null,
   admin: null,
+  adminSetup: null,
+  adminAuthMode: 'login',
   dashboard: null,
   credentials: [],
   selected: {},
@@ -642,7 +644,11 @@ function renderResults(results) {
 }
 
 function renderAdmin() {
-  if (!state.dashboard) return renderAdminLogin();
+  if (!state.dashboard) {
+    if (state.adminSetup?.setup_required) return renderAdminCredentialForm(false);
+    if (state.adminAuthMode === 'recovery') return renderAdminCredentialForm(true);
+    return renderAdminLogin();
+  }
   const data = state.dashboard;
   const page = node('div', 'admin-layout');
   const heading = node('section', 'admin-heading');
@@ -1053,7 +1059,7 @@ function renderAdminLogin() {
   const page = node('section', 'admin-login-wrap');
   const card = node('div', 'panel admin-login-card');
   add(card, node('span', 'admin-login-mark', 'IV'), node('p', 'eyebrow', 'IVSSU · Electoral Committee'), node('h1', '', 'Committee sign in'));
-  card.append(node('p', 'form-intro', 'Admin access is protected. Use the committee account configured for this election server.'));
+  card.append(node('p', 'form-intro', 'Sign in with the committee account created for this election.'));
   const form = node('form', 'stack-form');
   const email = field('Committee email', 'email', {
     name: 'email',
@@ -1091,9 +1097,125 @@ function renderAdminLogin() {
     }
   });
   card.append(form);
+  const recover = node('a', 'login-back', 'Forgot your committee password?');
+  recover.href = '#admin-recovery';
+  recover.addEventListener('click', (event) => {
+    event.preventDefault();
+    state.adminAuthMode = 'recovery';
+    showError('');
+    render();
+  });
   const back = node('a', 'login-back', '← Return to voter portal');
   back.href = '/';
-  card.append(back);
+  add(card, recover, back);
+  add(page, errorBanner(), card);
+  return page;
+}
+
+function renderAdminCredentialForm(recovery) {
+  const page = node('section', 'admin-login-wrap');
+  const card = node('div', 'panel admin-login-card');
+  const title = recovery ? 'Recover committee account' : 'Set up committee account';
+  add(
+    card,
+    node('span', 'admin-login-mark', 'IV'),
+    node('p', 'eyebrow', 'IVSSU · Electoral Committee'),
+    node('h1', '', title),
+    node(
+      'p',
+      'form-intro',
+      recovery
+        ? 'Use the one-time recovery code from the Render startup logs to set a new committee email and password.'
+        : 'Create the first committee account. Enter the one-time setup code printed in the Render startup logs.',
+    ),
+  );
+  const form = node('form', 'stack-form');
+  const setupCode = field('One-time setup / recovery code', 'text', {
+    name: 'setup_code',
+    autocomplete: 'one-time-code',
+    placeholder: 'Paste the code from Render logs',
+    required: true,
+  });
+  const name = field('Administrator name', 'text', {
+    name: 'name',
+    autocomplete: 'name',
+    placeholder: 'IVSSU Electoral Committee',
+    required: true,
+  });
+  const email = field('Committee email', 'email', {
+    name: 'email',
+    autocomplete: 'email',
+    placeholder: 'committee@example.org',
+    required: true,
+  });
+  const password = field('New password', 'password', {
+    name: 'password',
+    autocomplete: 'new-password',
+    placeholder: 'At least 12 characters, with upper/lowercase and a number',
+    required: true,
+  });
+  const confirmation = field('Confirm new password', 'password', {
+    name: 'confirm_password',
+    autocomplete: 'new-password',
+    placeholder: 'Enter the same password again',
+    required: true,
+  });
+  const submit = node(
+    'button',
+    'button button-green button-wide',
+    state.busy ? 'Saving account…' : recovery ? 'Reset committee account' : 'Create admin account',
+  );
+  submit.type = 'submit';
+  submit.disabled = state.busy;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const values = new FormData(form);
+    showError('');
+    state.busy = true;
+    render();
+    try {
+      await request(recovery ? '/api/admin/recover' : '/api/admin/setup', {
+        method: 'POST',
+        body: {
+          setup_code: values.get('setup_code'),
+          name: values.get('name'),
+          email: values.get('email'),
+          password: values.get('password'),
+          confirm_password: values.get('confirm_password'),
+        },
+      });
+      state.adminAuthMode = 'login';
+      notice(recovery ? 'Committee account recovered.' : 'Committee account created.');
+      await loadAdminDashboard(false);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      state.busy = false;
+      render();
+    }
+  });
+  add(form, setupCode, name, email, password, confirmation, submit);
+  card.append(form);
+  card.append(
+    node(
+      'p',
+      'form-help',
+      state.adminSetup?.recovery_available
+        ? 'The code is single-use and expires 30 minutes after the server starts. If it expires, restart/redeploy the service and use the new code in its startup logs.'
+        : 'The setup/recovery code has expired or has already been used. Restart/redeploy the service, then use the new code in its startup logs.',
+    ),
+  );
+  if (recovery) {
+    const back = node('a', 'login-back', '← Return to committee sign in');
+    back.href = '#admin-login';
+    back.addEventListener('click', (event) => {
+      event.preventDefault();
+      state.adminAuthMode = 'login';
+      showError('');
+      render();
+    });
+    card.append(back);
+  }
   add(page, errorBanner(), card);
   return page;
 }
@@ -1163,6 +1285,13 @@ async function loadPublic() {
 
 async function loadAdminDashboard(renderAfter = true) {
   try {
+    state.adminSetup = await request('/api/admin/setup-status');
+    if (state.adminSetup.setup_required) {
+      state.dashboard = null;
+      state.admin = null;
+      if (renderAfter) render();
+      return;
+    }
     const current = await request('/api/admin/session');
     if (!current.admin) {
       state.dashboard = null;
@@ -1211,9 +1340,19 @@ async function refreshPublicState() {
 }
 
 async function refreshAdminState() {
-  const previous = JSON.stringify({ dashboard: state.dashboard, admin: state.admin, error: state.error });
+  const previous = JSON.stringify({
+    dashboard: state.dashboard,
+    admin: state.admin,
+    adminSetup: state.adminSetup,
+    error: state.error,
+  });
   await loadAdminDashboard(false);
-  if (previous !== JSON.stringify({ dashboard: state.dashboard, admin: state.admin, error: state.error })) render();
+  if (previous !== JSON.stringify({
+    dashboard: state.dashboard,
+    admin: state.admin,
+    adminSetup: state.adminSetup,
+    error: state.error,
+  })) render();
 }
 
 function render() {

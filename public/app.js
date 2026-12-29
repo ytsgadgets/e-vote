@@ -704,7 +704,7 @@ function renderAdmin() {
   const candidatesPanel = node('section', 'panel');
   add(candidatesPanel, node('p', 'eyebrow', 'Committee review'), node('h2', 'panel-title', 'Candidates & screening'));
   candidatesPanel.append(node('p', 'candidate-note', 'Add or update candidates and positions before voting starts. Only cleared aspirants appear on the ballot.'));
-  candidatesPanel.append(renderAddCandidateForm(data.election.status));
+  candidatesPanel.append(renderAddCandidateForm(data.election.status, data.offices));
   const candidateList = node('div', 'admin-candidate-list');
   for (const candidate of data.candidates) {
     const row = node('div', 'admin-candidate-row');
@@ -713,9 +713,9 @@ function renderAdmin() {
     const nameInput = node('input', 'text-input');
     nameInput.value = candidate.name;
     nameInput.setAttribute('aria-label', `Candidate name: ${candidate.name}`);
-    const officeInput = node('input', 'text-input');
-    officeInput.value = candidate.office;
+    const officeInput = createOfficeSelect(data.offices, candidate.office);
     officeInput.setAttribute('aria-label', `Position for ${candidate.name}`);
+    officeInput.disabled = state.busy || data.election.status !== 'draft';
     add(details, nameInput, officeInput);
     const select = node('select', 'select-input');
     select.setAttribute('aria-label', `Screening for ${candidate.name}`);
@@ -836,13 +836,31 @@ function renderSchedulePanel(data) {
   return panel;
 }
 
-function renderAddCandidateForm(status) {
+function createOfficeSelect(offices, selectedOffice = '') {
+  const select = node('select', 'select-input');
+  if (!selectedOffice) {
+    const placeholder = node('option', '', 'Select a post');
+    placeholder.value = '';
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.append(placeholder);
+  }
+  for (const office of offices) {
+    const option = node('option', '', office);
+    option.value = office;
+    option.selected = office === selectedOffice;
+    select.append(option);
+  }
+  return select;
+}
+
+function renderAddCandidateForm(status, offices) {
   const form = node('form', 'candidate-add-form');
-  const office = field('Position', 'text', {
-    name: 'office',
-    placeholder: 'e.g. Welfare Officer',
-    required: true,
-  });
+  const officeField = node('label', 'field');
+  const office = createOfficeSelect(offices);
+  office.name = 'office';
+  office.required = true;
+  add(officeField, node('span', 'field-label', 'Position'), office);
   const name = field('Candidate name', 'text', {
     name: 'name',
     placeholder: 'Full name',
@@ -870,7 +888,7 @@ function renderAddCandidateForm(status) {
       render();
     }
   });
-  add(form, office, name, submit);
+  add(form, officeField, name, submit);
   return form;
 }
 

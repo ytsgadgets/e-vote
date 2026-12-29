@@ -240,17 +240,33 @@ try {
 
   const addedCandidate = await call(base, '/api/admin/candidates', {
     method: 'POST',
-    body: { name: 'Temporary Candidate', office: 'Welfare Officer' },
+    body: { name: 'Temporary Candidate', office: 'President' },
     jar: admin,
   });
   assert.equal(addedCandidate.status, 201);
   const addedCandidateId = addedCandidate.data.candidate.id;
+  const samePostCandidate = await call(base, '/api/admin/candidates', {
+    method: 'POST',
+    body: { name: 'Another Temporary Candidate', office: 'President' },
+    jar: admin,
+  });
+  assert.equal(samePostCandidate.status, 201);
+  const unknownPost = await call(base, '/api/admin/candidates', {
+    method: 'POST',
+    body: { name: 'Unlisted Post Candidate', office: 'Welfare Officer' },
+    jar: admin,
+  });
+  assert.equal(unknownPost.status, 400);
   assert.equal((await call(base, `/api/admin/candidates/${addedCandidateId}`, {
     method: 'PATCH',
-    body: { name: 'Updated Temporary Candidate', office: 'Welfare Officer' },
+    body: { name: 'Updated Temporary Candidate', office: 'Treasurer' },
     jar: admin,
   })).status, 200);
   assert.equal((await call(base, `/api/admin/candidates/${addedCandidateId}`, {
+    method: 'DELETE',
+    jar: admin,
+  })).status, 200);
+  assert.equal((await call(base, `/api/admin/candidates/${samePostCandidate.data.candidate.id}`, {
     method: 'DELETE',
     jar: admin,
   })).status, 200);

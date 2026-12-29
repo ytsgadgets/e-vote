@@ -155,6 +155,7 @@ const initialCandidates = [
   ['Treasurer', 'AbdulRaheem Mahmud Ayomide'],
   ['Public Relations Officer', 'Oyewoade Isaac Tolulope'],
 ];
+const officialOffices = [...new Set(initialCandidates.map(([office]) => office))];
 const addCandidate = db.prepare(
   'INSERT OR IGNORE INTO candidates (election_id, office, name, sort_order) VALUES (?, ?, ?, ?)',
 );
@@ -557,6 +558,18 @@ function validateName(value, field) {
   return name;
 }
 
+function validateCandidateOffice(value) {
+  const office = validateName(value, 'Position');
+  const officialOffice = officialOffices.find((candidateOffice) => candidateOffice.toLowerCase() === office.toLowerCase());
+  if (officialOffice) return officialOffice;
+  const existingOffice = get(
+    'SELECT office FROM candidates WHERE election_id = ? AND office = ? COLLATE NOCASE LIMIT 1',
+    [electionId, office],
+  );
+  if (!existingOffice) fail(400, 'Choose one of the listed election positions.', 'bad_request');
+  return existingOffice.office;
+}
+
 function validateMatric(value) {
   const matric = String(value || '').trim();
   if (matric.length < 3 || matric.length > 40 || !/^[a-z0-9/-]+$/i.test(matric)) {
@@ -954,6 +967,13 @@ async function handleApi(req, res, url) {
       candidates: all('SELECT id, office, name, sort_order, screening_status FROM candidates WHERE election_id = ? ORDER BY sort_order', [
         electionId,
       ]),
+      offices: [
+        ...new Set([
+          ...officialOffices,
+          ...all('SELECT DISTINCT office FROM candidates WHERE election_id = ? ORDER BY office', [electionId])
+            .map((candidate) => candidate.office),
+        ]),
+      ],
       voters: all(
         `SELECT id, name, email, matric_ciphertext, registration_status, is_active, created_at
            FROM voters WHERE election_id = ? ORDER BY id DESC`,
@@ -1043,7 +1063,7 @@ async function handleApi(req, res, url) {
     }
     const body = await readJson(req);
     const name = validateName(body.name, 'Candidate name');
-    const office = validateName(body.office, 'Position');
+    const office = validateCandidateOffice(body.office);
     if (get('SELECT id FROM candidates WHERE election_id = ? AND office = ? AND name = ? COLLATE NOCASE', [
       electionId,
       office,
@@ -1085,7 +1105,7 @@ async function handleApi(req, res, url) {
     ]);
     if (!candidate) fail(404, 'Candidate not found.', 'not_found');
     const name = validateName(body.name, 'Candidate name');
-    const office = validateName(body.office, 'Position');
+    const office = validateCandidateOffice(body.office);
     if (get(
       `SELECT id FROM candidates
         WHERE election_id = ? AND office = ? AND name = ? COLLATE NOCASE AND id <> ?`,

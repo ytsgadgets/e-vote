@@ -43,7 +43,8 @@ Members can register from the voter portal while registration is open. Each
 applicant receives a voter ID and access code once, but remains pending until
 the committee verifies their details against the union-member list and approves
 them in the dashboard. The committee can also add candidates, edit their
-positions, record screening decisions, and issue credentials directly.
+positions using the official post dropdown, record screening decisions, and
+issue credentials directly. Multiple aspirants may be added for the same post.
 
 In the dashboard, set the registration close time and optional voting start and
 close times. The server enforces these deadlines on every request; a background

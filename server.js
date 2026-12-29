@@ -1262,11 +1262,16 @@ const server = http.createServer(async (req, res) => {
       res.destroy();
       return;
     }
-    const status = error instanceof ApiError ? error.status : 500;
+    const databaseConflict = error?.code === '23505';
+    const status = error instanceof ApiError ? error.status : databaseConflict ? 409 : 500;
     if (status >= 500) console.error('[server]', error);
     sendJson(res, status, {
-      error: status >= 500 ? 'Something went wrong on the server.' : error.message,
-      code: error.code || 'server_error',
+      error: status >= 500
+        ? 'Something went wrong on the server.'
+        : error instanceof ApiError
+          ? error.message
+          : 'That record already exists.',
+      code: databaseConflict ? 'conflict' : error.code || 'server_error',
     });
   }
 });
@@ -1274,7 +1279,11 @@ const server = http.createServer(async (req, res) => {
 server.listen(port, host, () => {
   console.log(`IVSSU E-Voting System listening on http://${host}:${port}`);
   console.log(`Database: ${databasePath}`);
-  console.warn(`Persistence warning: ${databasePath} survives restarts only when stored on a persistent disk or volume.`);
+  if (database.databasePath) {
+    console.warn(`Persistence warning: ${databasePath} survives restarts only when stored on a persistent disk or volume.`);
+  } else {
+    console.log('Persistence: using external PostgreSQL configured by DATABASE_URL.');
+  }
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

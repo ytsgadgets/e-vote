@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -69,6 +69,22 @@ async function waitForServer(base, output) {
 }
 
 try {
+  const renderGuardDataDir = path.join(temp, 'render-guard-data');
+  const renderGuard = spawnSync(process.execPath, ['server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      RENDER_SERVICE_ID: 'test-render-service',
+      DATABASE_URL: '',
+      DATA_DIR: renderGuardDataDir,
+    },
+    encoding: 'utf8',
+  });
+  assert.notEqual(renderGuard.status, 0);
+  assert.match(renderGuard.stderr, /DATABASE_URL is required on Render/);
+  assert.equal(fs.existsSync(renderGuardDataDir), false);
+  console.log('PASS — Render refuses to start on ephemeral SQLite without DATABASE_URL');
+
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   let log = '';
@@ -81,6 +97,8 @@ try {
       PUBLIC_URL: base,
       COOKIE_SECURE: 'false',
       DATA_DIR: path.join(temp, 'data'),
+      DATABASE_URL: '',
+      RENDER_SERVICE_ID: '',
       ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -547,6 +565,8 @@ try {
       PUBLIC_URL: recoveryBase,
       COOKIE_SECURE: 'false',
       DATA_DIR: path.join(temp, 'data'),
+      DATABASE_URL: '',
+      RENDER_SERVICE_ID: '',
       ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
     },
     stdio: ['ignore', 'pipe', 'pipe'],

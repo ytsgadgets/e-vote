@@ -39,54 +39,30 @@ server startup logs. The code expires after 30 minutes and is consumed when
 used. To recover a forgotten admin password, restart the service and use the
 new one-time recovery code from its startup logs. Restrict access to those logs.
 
-The app does not clear the database during startup. Locally it uses SQLite
-under `DATA_DIR` (by default, `./data`). For Render Free, use Supabase
-PostgreSQL by setting `DATABASE_URL`; the app selects PostgreSQL when this
-variable is set and refuses to fall back to ephemeral SQLite on Render. The
-dashboard's test-data reset is a separate manual action that requires the
-admin password and explicit confirmation.
+The app uses SQLite under `DATA_DIR` (by default, `./data`) and does not clear
+the database during startup. It no longer connects to PostgreSQL. The
+dashboard's test-data reset is a separate manual action that requires the admin
+password and explicit confirmation.
 
-### Supabase PostgreSQL setup
+### Shared-host deployment (including LyHosting)
 
-Create a dedicated Supabase project, then copy its PostgreSQL connection string
-from **Connect**. For a persistent Render backend on an IPv4-only network,
-choose the Supabase **Session pooler** connection method. Add the full string
-as the Render service's `DATABASE_URL` environment variable; keep it secret and
-never put it in frontend code or commit it. The app creates its schema and
-seeds the election on first start, and subsequent deploys use that same
-database.
+Before deploying, confirm that your hosting plan supports long-running Node.js
+applications and provides **Node.js 22.9.0 or newer**. The app uses Node's
+built-in SQLite module. A PHP-only plan or an older Node.js version cannot run
+this app unmodified.
 
-Supabase Free projects may pause after a week of inactivity and do not include
-downloadable database backups. Take and verify your own backups before relying
-on it for an election. Supabase lists current limits in its
-[pricing documentation](https://supabase.com/pricing).
+Set the app's `DATA_DIR` to an absolute, writable directory that persists across
+app restarts and deployments. Prefer a private directory outside the public
+website/document root, for example `/home/CPANEL_USERNAME/ivssu-data`; replace
+the example username with the path shown in your hosting control panel. Keep
+the app's `ELECTION_ROSTER_SECRET` stable and private as well. Configure the
+hosting panel's Node.js application to start `server.js` and use its assigned
+`PORT`. The exact panel steps vary by provider and plan.
 
-Changing to Supabase does not recover a database Render has already discarded.
-Without a backup of the old SQLite file, the old admin account and election
-data cannot be imported; the new Supabase database will need admin setup once.
-After that, keep the same `DATABASE_URL` across deploys to retain its data.
-
-### Render persistent-disk alternative
-
-Render's free web service plan does not provide persistent disks. To keep
-SQLite instead, upgrade the service to a plan that supports disks, add a disk
-with mount path `/var/data`, and set `DATA_DIR` to exactly `/var/data`. Confirm
-the startup log reports `Database: /var/data/ivssu-election.sqlite`.
-
-### Render persistent-disk setup
-
-Render's free web service plan does not provide persistent disks. Upgrade the
-service to a plan that supports disks, then add a disk in the service's **Disks**
-settings with mount path `/var/data`. Set the service environment variable
-`DATA_DIR` to exactly `/var/data` and deploy. Confirm the startup log reports
-`Database: /var/data/ivssu-election.sqlite` before creating the admin account
-or entering election data. Do not change the mount path or remove the disk after
-that.
-
-If a previous deploy already lost its ephemeral database and no backup exists,
-the former admin account and election data cannot be recovered from the new
-empty database. The first start using the new disk will require admin setup
-once; subsequent deploys will keep that account and data on the disk.
+The SQLite database and election records persist only while the configured
+storage directory is retained by the host. Back it up regularly and verify
+those backups. This SQLite-only build refuses to start on Render to avoid
+silently creating an ephemeral database there.
 
 Members can register from the voter portal while registration is open. Each
 applicant receives their email and a cryptographically generated 5-digit

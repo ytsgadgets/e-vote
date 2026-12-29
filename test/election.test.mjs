@@ -75,15 +75,14 @@ try {
     env: {
       ...process.env,
       RENDER_SERVICE_ID: 'test-render-service',
-      DATABASE_URL: '',
       DATA_DIR: renderGuardDataDir,
     },
     encoding: 'utf8',
   });
   assert.notEqual(renderGuard.status, 0);
-  assert.match(renderGuard.stderr, /DATABASE_URL is required on Render/);
+  assert.match(renderGuard.stderr, /SQLite-only build is not configured for Render/);
   assert.equal(fs.existsSync(renderGuardDataDir), false);
-  console.log('PASS — Render refuses to start on ephemeral SQLite without DATABASE_URL');
+  console.log('PASS — Render refuses to start with this SQLite-only deployment');
 
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -97,7 +96,6 @@ try {
       PUBLIC_URL: base,
       COOKIE_SECURE: 'false',
       DATA_DIR: path.join(temp, 'data'),
-      DATABASE_URL: '',
       RENDER_SERVICE_ID: '',
       ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
     },
@@ -565,7 +563,6 @@ try {
       PUBLIC_URL: recoveryBase,
       COOKIE_SECURE: 'false',
       DATA_DIR: path.join(temp, 'data'),
-      DATABASE_URL: '',
       RENDER_SERVICE_ID: '',
       ELECTION_ROSTER_SECRET: 'test-only-secret-with-at-least-32-characters',
     },

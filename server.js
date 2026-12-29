@@ -8,13 +8,12 @@ import { createDatabase } from './database.js';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, 'public');
 const dataDir = path.resolve(root, process.env.DATA_DIR || './data');
-const databaseUrl = String(process.env.DATABASE_URL || '').trim();
-if (process.env.RENDER_SERVICE_ID && !databaseUrl) {
-  throw new Error('DATABASE_URL is required on Render. Refusing to create a new ephemeral SQLite database.');
+if (process.env.RENDER_SERVICE_ID) {
+  throw new Error('This SQLite-only build is not configured for Render. Use a host with persistent storage.');
 }
-const database = await createDatabase({ databaseUrl, dataDir });
+const database = await createDatabase({ dataDir });
 const { all, get, run, transaction } = database;
-const databasePath = database.databasePath || 'Supabase PostgreSQL (DATABASE_URL)';
+const databasePath = database.databasePath;
 const port = Number(process.env.PORT || 4170);
 const host = process.env.HOST || '127.0.0.1';
 const cookieSecure = process.env.COOKIE_SECURE === 'true' || /^https:/i.test(process.env.PUBLIC_URL || '');
@@ -1279,11 +1278,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(port, host, () => {
   console.log(`IVSSU E-Voting System listening on http://${host}:${port}`);
   console.log(`Database: ${databasePath}`);
-  if (database.databasePath) {
-    console.warn(`Persistence warning: ${databasePath} survives restarts only when stored on a persistent disk or volume.`);
-  } else {
-    console.log('Persistence: using external PostgreSQL configured by DATABASE_URL.');
-  }
+  console.warn(`Persistence warning: ${databasePath} survives restarts only while its hosting storage is retained.`);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
